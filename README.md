@@ -100,7 +100,7 @@ py -3.12 build_windows.py --iscc "D:\Program Files\Inno Setup 7\ISCC.exe"
 
 ### macOS
 
-macOS 版使用同一套源码，需要 Python 3.12 和 Xcode Command Line Tools。在仓库根目录运行。
+macOS 版使用同一套源码，从源码运行只需要 Python 3.12。在仓库根目录运行。
 
 ```bash
 python3.12 -m venv .venv
@@ -108,7 +108,7 @@ python3.12 -m venv .venv
 .venv/bin/python src/airport_canvas/gui.py
 ```
 
-构建应用程序包和 DMG。
+构建应用程序包和 DMG。Nuitka 需要 C 编译器，因此构建还需要 Xcode Command Line Tools（`xcode-select --install`）。最终用户运行构建好的应用时无需安装。
 
 ```bash
 .venv/bin/python -m pip install Nuitka
@@ -160,7 +160,7 @@ If Windows x64 downloads are available under **Releases**, extract the entire po
 
 To run from source, install requirements with `py -3.12 -m pip install -r requirements.txt` and run `py -3.12 src/airport_canvas/gui.py`. To build, use Windows x64, Python 3.12 x64, Visual Studio C++ Build Tools, Nuitka and Inno Setup. Run `py -3.12 build_windows.py --iscc "PATH_TO_ISCC.exe"` with the actual compiler path. Use `--portable-only` for the portable build. Outputs are written to `release/`.
 
-On macOS, use Python 3.12 with the Xcode Command Line Tools. Create a virtual environment with `python3.12 -m venv .venv`, install requirements with `.venv/bin/python -m pip install -r requirements.txt` and run `.venv/bin/python src/airport_canvas/gui.py`. To build, install Nuitka and run `.venv/bin/python build_macos.py`. This writes `Airport Canvas.app` and a DMG to `release/` for the architecture of the Python that built it. The bundle is signed ad hoc and is not notarized, so other Macs must allow it under System Settings → Privacy & Security on first launch. Pass `--sign-identity` to sign with a Developer ID certificate. Shortcuts use `⌘` in place of `Ctrl` and `⌥` in place of `Alt`.
+On macOS, running from source needs only Python 3.12. Create a virtual environment with `python3.12 -m venv .venv`, install requirements with `.venv/bin/python -m pip install -r requirements.txt` and run `.venv/bin/python src/airport_canvas/gui.py`. To build, install Nuitka and the Xcode Command Line Tools (`xcode-select --install`), which provide the C compiler Nuitka needs, then run `.venv/bin/python build_macos.py`. End users of the built app need neither. This writes `Airport Canvas.app` and a DMG to `release/` for the architecture of the Python that built it. The bundle is signed ad hoc and is not notarized, so other Macs must allow it under System Settings → Privacy & Security on first launch. Pass `--sign-identity` to sign with a Developer ID certificate. Shortcuts use `⌘` in place of `Ctrl` and `⌥` in place of `Alt`.
 
 ### Illustrated workflows
 
