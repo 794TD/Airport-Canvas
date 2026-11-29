@@ -486,6 +486,7 @@ EN.update({
     '吸附 · 跑道中点':'Snapped · Runway Midpoint',
     '已生成方向标记牌':'Direction Signs Generated',
     '详细信息见 gui_error.log':'See gui_error.log for details',
+    '增量画面与完整重建不一致，已改用完整重建':'The incremental frame differed from a full rebuild; full rebuilds are now used',
 })
 EN['示例工程：ZSQD']='Example Project: ZSQD'
 EN.update(dict(row.split('|',1) for row in '''

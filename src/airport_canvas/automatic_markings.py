@@ -147,7 +147,9 @@ def generated_markings(scene,apply_overrides=True,*,stand_designs=None):
                     width=p.get('aircraft_span',12),number=p.get('stand_number') or a['name'])
                 continue
             from stand_profiles import lead_design
-            design=lead_design(a,scene)
+            from frame_memo import recall,OBJECT_KINDS
+            # A lead-in design follows its own stand and the pavement, never another stand.
+            design=recall(scene,'stand_design',lambda:lead_design(a,scene),kinds=OBJECT_KINDS,own=aid)
             if stand_designs is not None:
                 stand_designs[aid]=design
             from stand10 import bridge
@@ -242,7 +244,9 @@ def generated_markings(scene,apply_overrides=True,*,stand_designs=None):
             q,u=anchor;add(mid,'NO_ENTRY',[q,[q[k]+u[k]*10 for k in (0,1)]],text='NO ENTRY',text_height=2 if m.get('code_letter','C') in ('A','B') else 4,character_ratio=.4,margin=.5)
     from roads10 import generated as road_generated
     result.update(road_generated(scene))
-    result.update(__import__('roads17').generated(scene))
+    from frame_memo import recall,PAVEMENT_FREE
+    # Road and direction signs are laid out along routes; stands and buildings do not move them.
+    result.update(recall(scene,'road_marks17',lambda:__import__('roads17').generated(scene),kinds=('STAND','EQUIPMENT'),sections=PAVEMENT_FREE))
     from deice11 import generated as deice_generated
     result.update(deice_generated(scene))
     from holding10 import refine_generated
@@ -258,7 +262,7 @@ def generated_markings(scene,apply_overrides=True,*,stand_designs=None):
     result.update(closure_components(scene))
     result=__import__('model20').locations(scene,result)
     result=__import__('segments18').locations(scene,result)
-    result.update(__import__('directions20_18').generated(scene))
+    result.update(recall(scene,'direction_signs',lambda:__import__('directions20_18').generated(scene),kinds=('STAND','EQUIPMENT'),sections=PAVEMENT_FREE))
     result=__import__('enhanced19').refine(scene,result)
     result=__import__('styles19').normalize(scene,__import__('rules13').refine(scene,result),reposition=True)
     result=__import__('runway20').relocate(scene,result)
@@ -352,7 +356,10 @@ def generated_markings(scene,apply_overrides=True,*,stand_designs=None):
                        'PUSH_WAIT:'+suffix,width=2,line_width=.15,stand_part=True)
         stop['pushback_parent']=oid
         result[stop['id']]=stop
-    for oid,board in no_entry_boards(scene,(*result.values(),*scene.assets.values())).items():
+    from frame_memo import recall,OBJECT_KINDS
+    # Boards follow the NO ENTRY inscriptions and the pavement edge only.
+    entries=[mark for mark in (*result.values(),*scene.assets.values()) if mark['props'].get('mark_type')=='NO_ENTRY']
+    for oid,board in recall(scene,'no_entry_boards',lambda:no_entry_boards(scene,entries),kinds=OBJECT_KINDS,inputs=(entries,)).items():
         if not apply_overrides or not scene.data['generated_overrides'].get(oid,{}).get('hidden'):
             result[oid]=board
     for mark in result.values():

@@ -222,9 +222,8 @@ def merged_work_zone_hatches(zones,marks):
 
 
 def merge_work_zone_outlines(scene,items,marks):
-    from geometry11 import Point,line_merge,lines,polygon,unary_union
     styles=scene.data['meta'].get('object_display',{})
-    zones=[]
+    rows=[]
     for index,item in enumerate(items):
         mark=marks.get(item['oid'],{})
         if (item['type']!='polygon' or not item.get('stroke') or item.get('fill')
@@ -232,20 +231,37 @@ def merge_work_zone_outlines(scene,items,marks):
             continue
         visible=all(not styles.get(oid,{}).get('hidden') and styles.get(oid,{}).get('opacity',1)>0
                     for oid in (item['oid'],mark.get('owner',item['oid'])))
-        if visible:
-            shape=polygon(item['points'])
-            if not shape.is_empty:zones.append((index,item,shape))
-    if len(zones)<2:return items
+        if visible:rows.append((index,item))
+    if len(rows)<2:return items
+    props={item['oid']:marks[item['oid']]['props'] for _,item in rows}
+    waiting={oid for oid,p in props.items() if p['mark_type']=='TEMP_WAIT'}
+    texts=[(index,item) for index,item in enumerate(items) if item['type']=='text' and item['oid'] in waiting]
+    from frame_memo import recall
+    # The merged outline follows the visible work zones, their marks and their labels only.
+    plan=recall(scene,'work_zone_merge',lambda:work_zone_plan(rows,props,texts),kinds=None,inputs=(rows,props,texts))
+    if plan is None:return items
+    replacements,retained_labels,temporary,removed_labels,suppressed=plan
+    return [part for index,item in enumerate(items)
+            if (item['type']!='text' or (index in retained_labels if item['oid'] in temporary
+                                        else item['oid'] not in removed_labels))
+            and (item['type']!='line' or item['oid'] not in suppressed)
+            for part in replacements.get(index,(item,))]
+
+
+def work_zone_plan(rows,props,texts):
+    from geometry11 import Point,line_merge,lines,polygon,unary_union
+    zones=[(index,item,shape) for index,item in rows for shape in (polygon(item['points']),) if not shape.is_empty]
+    if len(zones)<2:return None
     boundary=unary_union(shape for _,_,shape in zones).boundary
     removed_labels={item['oid'] for _,item,shape in zones
                     if shape.boundary.difference(boundary).length>1e-6}
     temporary={item['oid']:shape for _,item,shape in zones
-               if marks[item['oid']]['props']['mark_type']=='TEMP_WAIT'}
+               if props[item['oid']]['mark_type']=='TEMP_WAIT'}
     from shapely.ops import nearest_points
     retained_labels=set()
     seen=set()
-    for index,item in enumerate(items):
-        if item['type']!='text' or item['oid'] not in temporary:continue
+    for index,item in texts:
+        if item['oid'] not in temporary:continue
         point=Point(item['points'][0])
         _,edge_point=nearest_points(point,temporary[item['oid']].boundary)
         if boundary.distance(edge_point)>1e-6:continue
@@ -263,26 +279,41 @@ def merge_work_zone_outlines(scene,items,marks):
         index,item,_=zones[0]
         replacements[index].extend(dict(item,type='line',points=[list(q) for q in line.coords],work_zone_outline=True)
                                    for line in lines(boundary))
-    hatches,suppressed=merged_work_zone_hatches(zones,marks)
+    hatches,suppressed=merged_work_zone_hatches(zones,{oid:dict(props=p) for oid,p in props.items()})
     for index,item,_ in zones:
         replacements[index].extend(hatches.get(item['oid'],()))
-    return [part for index,item in enumerate(items)
-            if (item['type']!='text' or (index in retained_labels if item['oid'] in temporary
-                                        else item['oid'] not in removed_labels))
-            and (item['type']!='line' or item['oid'] not in suppressed)
-            for part in replacements.get(index,(item,))]
+    return replacements,retained_labels,set(temporary),removed_labels,suppressed
 
 
-def clip_work_zones_at_stands(items,marks,bridge_polygons=()):
+def clip_work_zones_at_stands(items,marks,bridge_polygons=(),scene=None):
     from geometry11 import LineString,Point,STRtree,lines,polygon,unary_union
+    from frame_memo import recall,digest
     safety=[mark for mark in marks.values() if mark['props'].get('mark_type')=='STAND_SAFETY']
     shapes=[polygon(mark['points']) for mark in safety]
     tree=STRtree(shapes)
-    bridge_shapes=[polygon(m['points']) for m in marks.values()
+    bridge_points=[m['points'] for m in marks.values()
                    if m['props'].get('mark_type') in ('BRIDGE_AREA','BRIDGE_COMPOSITE')]
-    bridge_shapes.extend(polygon(points) for points in bridge_polygons)
+    bridge_points.extend(bridge_polygons)
+    bridge_shapes=[polygon(points) for points in bridge_points]
     bridge_tree=STRtree(bridge_shapes)
-    result=[]
+    result=[];hashed={}
+    def outline_key(kind,index,points):
+        """Many strokes meet the same outline; its points are hashed once a frame."""
+        key=hashed.get((kind,index))
+        if key is None:key=hashed[kind,index]=digest(points).hex()
+        return key
+    def clip(item,geometry,margin,blockers):
+        mask=unary_union(blockers)
+        if margin:mask=mask.buffer(margin)
+        if not geometry.intersects(mask):return [item]
+        parts=[]
+        if item['type']!='text':
+            for segment in lines(geometry.difference(mask)):
+                coords=[list(q) for q in segment.coords]
+                station=geometry.project(Point(coords[0]))
+                parts.append(dict(item,type='line',points=coords,fill=None,
+                                  dash_offset=item.get('dash_offset',0)+station))
+        return parts
     for item in items:
         mark=marks.get(item['oid'],{})
         kind=mark.get('props',{}).get('mark_type')
@@ -301,24 +332,18 @@ def clip_work_zones_at_stands(items,marks,bridge_polygons=()):
         else:
             geometry=LineString(points+[points[0]] if item['type']=='polygon' else points)
             margin=item.get('width',.1)/2
-        nearby=tree.query(geometry.buffer(margin) if margin else geometry)
+        reach=geometry.buffer(margin) if margin else geometry
         owner=mark.get('owner')
-        blockers=[shapes[i] for i in nearby if not bridge or not owner or safety[i].get('owner')!=owner]
-        if not bridge:
-            blockers.extend(bridge_shapes[i] for i in bridge_tree.query(geometry.buffer(margin) if margin else geometry))
-        if not blockers:
+        near=[int(i) for i in tree.query(reach) if not bridge or not owner or safety[i].get('owner')!=owner]
+        bridges=[] if bridge else [int(i) for i in bridge_tree.query(reach)]
+        if not near and not bridges:
             result.append(item)
             continue
-        mask=unary_union(blockers)
-        if margin:mask=mask.buffer(margin)
-        if not geometry.intersects(mask):
-            result.append(item)
-        elif item['type']!='text':
-            for segment in lines(geometry.difference(mask)):
-                coords=[list(q) for q in segment.coords]
-                station=geometry.project(Point(coords[0]))
-                result.append(dict(item,type='line',points=coords,fill=None,
-                                   dash_offset=item.get('dash_offset',0)+station))
+        cut=lambda:clip(item,geometry,margin,[shapes[i] for i in near]+[bridge_shapes[i] for i in bridges])
+        # What is left of one work-zone stroke depends on the stroke and the outlines it meets, nothing else.
+        result.extend(cut() if scene is None else recall(scene,'work_zone_clip',cut,kinds=None,
+                      inputs=(item,digest([[outline_key(0,i,safety[i]['points']) for i in near],
+                                           [outline_key(1,i,bridge_points[i]) for i in bridges]]))))
     return result
 
 

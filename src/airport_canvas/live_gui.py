@@ -42,14 +42,38 @@ def live_demo():
     scene.past.clear();return scene
 
 
-def build_frame(data,options,multicore=True):
+def build_frame(data,options,multicore=True,memo=None,snapshot=None,cancel=None):
     scene=AirportScene(data)
     scene.multicore_enabled=multicore
+    scene._frame_cancel=cancel
     start=time.perf_counter()
     stand_designs={}
-    generated=generated_markings(scene,stand_designs=stand_designs)
-    items=display_list(scene,*options,generated=generated,stand_designs=stand_designs)
+    if memo is not None:
+        # Passes whose inputs match an earlier frame are restored, not recomputed.
+        memo.attach(scene,snapshot)
+    try:
+        generated=generated_markings(scene,stand_designs=stand_designs)
+        items=display_list(scene,*options,generated=generated,stand_designs=stand_designs)
+    finally:
+        if memo is not None:memo.finish()
     return items,generated,crossings(scene),(time.perf_counter()-start)*1000
+
+def frame_digest(frame):
+    """Value- and order-exact fingerprint of the items, automatic marks and junctions of a frame."""
+    import hashlib
+    text=json.dumps(frame[:3],ensure_ascii=False,default=repr,separators=(',',':'))
+    return hashlib.blake2b(text.encode('utf-8','surrogatepass'),digest_size=16).digest()
+
+def build_checked_frame(*args):
+    frame=build_frame(*args)
+    return (*frame,frame_digest(frame))
+
+def rebuild_for_check(data,options,multicore,cancel):
+    """Full rebuild that confirms an incremental frame; it gives way to the next edit."""
+    from frame_memo import Cancelled
+    try:frame=build_frame(data,options,multicore,cancel=cancel)
+    except Cancelled:return None
+    return frame,frame_digest(frame)
 
 def build_audit(data,generated=None):return validate_scene(AirportScene(data),generated=generated)
 
@@ -132,6 +156,9 @@ class LiveEditor(EditorApp):
             self.refresh()
         except ValueError as exc:self.property_error.configure(text=str(exc))
 
+    def auto_tree_parent(self,a,entries):
+        """Tree row under which an automatic mark is listed."""
+        return a['owner']
     def sync_tree(self):
         self._syncing_tree=True
         try:
@@ -148,7 +175,7 @@ class LiveEditor(EditorApp):
                 kind=a['kind'];cat=kind if kind in roots else 'TAXIWAY' if kind in ('APRON_TAXIWAY','STAND_TAXILANE') else 'OTHER'
                 entries[aid]=(parent_of(self.scene,aid) or 'CAT:'+cat,a['name'],NAMES[kind])
             for mid,m in self.scene.movements.items():entries[mid]=(parent_of(self.scene,mid) or 'CAT:MOVEMENT',m['name'],ROLE_NAMES[m['role']])
-            for aid,a in self.auto_assets.items():entries[aid]=(a['owner'],a['name'],'自动标记')
+            for aid,a in self.auto_assets.items():entries[aid]=(self.auto_tree_parent(a,entries),a['name'],'自动标记')
             routes=route_objects(self.scene)
             for j in self._junctions:entries[j['id']]=('CAT:JUNCTION',' × '.join(routes[k]['name'] for k in j['assets']),'岔路口')
             done=set()
@@ -249,7 +276,7 @@ class LiveEditor(EditorApp):
         return len(self.scene.assets)+len(self.scene.movements)>=100
 
     def rebuild_scene(self):
-        self._frame_key=None;self.highlight_tool()
+        self._frame_key=None;self._frame_digest=None;self.highlight_tool()
         self.scene.multicore_enabled=getattr(self,'multicore_enabled',True)
         stand_designs={}
         self.auto_assets=generated_markings(self.scene,stand_designs=stand_designs)
@@ -260,6 +287,13 @@ class LiveEditor(EditorApp):
         self.sync_tree();self.update_inspector();self.redraw();self.update_title();self.schedule_audit()
 
     def options(self):return self.labels.get(),self.facilities.get(),self.protection.get()
+    def frame_memo(self):
+        if not getattr(self,'incremental_frames',True):return None
+        memo=self.__dict__.get('_frame_memo')
+        if memo is None:
+            from frame_memo import FrameMemo
+            memo=self._frame_memo=FrameMemo()
+        return memo
     def current_frame_key(self):return id(self.scene),self.scene.revision,self.options(),getattr(self,'multicore_enabled',True)
     def schedule_frame(self):
         self._pending_frame=True
@@ -269,8 +303,25 @@ class LiveEditor(EditorApp):
         self._render_after=None
         if self._future is not None:return
         key=self.current_frame_key();self._pending_frame=False;self._frame_key=key
+        memo=self.frame_memo();snapshot=None;self._frame_pending_content=None
+        if memo is not None:
+            from frame_memo import Snapshot
+            snapshot=Snapshot(self.scene.data)
+            content=(snapshot.key(),self.options())
+            shown=self.__dict__.get('_frame_content')
+            if (shown and shown[0]==content and shown[1] is self.render_items and shown[2] is self.auto_assets
+                    and getattr(self,'_fit_after_open',None) is not self.scene):
+                # Only bitmaps, chart, lighting or view state changed: the drawn frame is still exact.
+                self._generated_revision=(self.scene,self.scene.revision)
+                self.sync_tree();self.redraw()
+                self.schedule_frame_check()
+                return
+            self._frame_pending_content=content
+        cancel=self.__dict__.get('_check_cancel')
+        if cancel is not None:cancel.set()
         self.show_processing('frame','正在计算编辑预览')
-        self._future=self._executor.submit(build_frame,copy.deepcopy(self.scene.data),self.options(),getattr(self,'multicore_enabled',True))
+        job=build_checked_frame if memo is not None and getattr(self,'verify_frames',False) else build_frame
+        self._future=self._executor.submit(job,copy.deepcopy(self.scene.data),self.options(),getattr(self,'multicore_enabled',True),memo,snapshot)
         self._poll_after=self.after(10,self.poll_frame)
     def poll_frame(self):
         self._poll_after=None
@@ -281,7 +332,10 @@ class LiveEditor(EditorApp):
         try:
             frame=future.result()
             if self._frame_key==self.current_frame_key():
-                self.render_items,self.auto_assets,self._junctions,self.last_build_ms=frame
+                self.render_items,self.auto_assets,self._junctions,self.last_build_ms=frame[:4]
+                content=self.__dict__.get('_frame_pending_content')
+                self._frame_content=(content,self.render_items,self.auto_assets) if content else None
+                self._frame_digest=frame[4] if len(frame)>4 else None
                 self._generated_revision=(self.scene,self.scene.revision)
                 self.sync_tree()
                 if getattr(self,'_fit_after_open',None) is self.scene:
@@ -297,6 +351,63 @@ class LiveEditor(EditorApp):
                 if finish:finish()
             self.property_error.configure(text='几何预览：'+str(exc))
         if self._pending_frame or self._frame_key!=self.current_frame_key():self.start_frame()
+        else:self.schedule_frame_check()
+
+    def schedule_frame_check(self):
+        """With verify_frames on, every reused frame is confirmed by a full rebuild once the editor is idle."""
+        if self.__dict__.get('_frame_digest') is None or not getattr(self,'verify_frames',False):return
+        job=self.__dict__.get('_check_after')
+        if job:self.after_cancel(job)
+        self._check_after=self.after(800,self.start_frame_check)
+    def start_frame_check(self):
+        self._check_after=None
+        if self._closed or self._future is not None or self.__dict__.get('_check_future') is not None:return
+        if self._frame_key!=self.current_frame_key() or self.__dict__.get('_frame_digest') is None:return
+        import threading
+        self._check_cancel=threading.Event();self._check_key=self._frame_key
+        self._check_future=self._executor.submit(rebuild_for_check,copy.deepcopy(self.scene.data),self.options(),getattr(self,'multicore_enabled',True),self._check_cancel)
+        self._check_poll=self.after(50,self.poll_frame_check)
+    def poll_frame_check(self):
+        self._check_poll=None
+        future=self.__dict__.get('_check_future')
+        if self._closed or future is None:return
+        if not future.done():self._check_poll=self.after(50,self.poll_frame_check);return
+        self._check_future=None;self._check_cancel=None
+        try:result=future.result()
+        except (ValueError,TypeError):return
+        if result is None or self._future is not None or self._check_key!=self.current_frame_key():
+            # Interrupted by an edit; the frame that replaces this one is checked in turn.
+            if self._future is None:self.schedule_frame_check()
+            return
+        frame,digest=result
+        self.frame_checks=self.__dict__.get('frame_checks',0)+1
+        if digest!=self.__dict__.get('_frame_digest'):self.frame_check_failed(frame)
+    def frame_check_failed(self,frame):
+        """A reused frame differed from the full rebuild: show the full one and stop reusing."""
+        shown=self.render_items;memo=self.__dict__.get('_frame_memo')
+        lines=[time.strftime('%Y-%m-%d %H:%M:%S')+'  incremental frame differed from full rebuild',
+               '  project: '+str(getattr(self,'filepath',None))+'  revision: '+str(self.scene.revision),
+               '  last edit: '+(str(self.scene.past[-1][0]) if self.scene.past else '-'),
+               '  reused/computed: '+(' '.join(f'{name}:{hit}/{hit+miss}' for name,(hit,miss) in memo.stats.items()) if memo else '-'),
+               f'  items: {len(shown)} shown, {len(frame[0])} rebuilt']
+        for index,(a,b) in enumerate(zip(shown,frame[0])):
+            if a!=b:
+                lines.append(f'  first difference: item {index} oid={b.get("oid")} fields={sorted(k for k in set(a)|set(b) if a.get(k)!=b.get(k))}');break
+        self.incremental_frames=False;self.__dict__.pop('_frame_memo',None)
+        self._frame_content=None;self._frame_digest=None
+        self.render_items,self.auto_assets,self._junctions,self.last_build_ms=frame
+        self._generated_revision=(self.scene,self.scene.revision)
+        self.sync_tree();self.redraw()
+        self.frame_check_failures=self.__dict__.get('frame_check_failures',0)+1
+        try:
+            target=self.frame_check_log()
+            target.parent.mkdir(parents=True,exist_ok=True)
+            with open(target,'a',encoding='utf-8') as log:log.write('\n'.join(lines)+'\n')
+        except OSError:pass
+        self.status.set('增量画面与完整重建不一致，已改用完整重建')
+    def frame_check_log(self):
+        from qt_core21 import C
+        return Path(C.QStandardPaths.writableLocation(C.QStandardPaths.StandardLocation.AppLocalDataLocation))/'Airport Canvas'/'frame_check.log'
 
     def schedule_audit(self):
         if self._audit_after:self.after_cancel(self._audit_after)

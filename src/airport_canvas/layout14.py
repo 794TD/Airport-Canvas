@@ -52,15 +52,19 @@ def clip_apron_edges(scene,items,generated):
             if segment.length>.01:out.append(dict(item,points=pts,dash_offset=item.get('dash_offset',0)+line.project(Point(pts[0]))))
     return out
 
-def solid_safety(items):
+def solid_safety(items,scene=None):
     # Geometry clipping can split a polyline at every corner. Joined round
     # buffers close raster/export seams without joining the deliberately open mouth.
     from geometry11 import LineString,polygons
+    from frame_memo import recall
+    def solid(item):
+        return [dict(item,type='polygon',points=[list(q) for q in poly.exterior.coords][:-1],fill=item['stroke'],stroke=None)
+                for poly in polygons(LineString(item['points']).buffer(item.get('width',.1)/2,cap_style=1,join_style=1))]
     out=[]
     for item in items:
         if not item.get('continuous_safety14') or item.get('dash'):out.append(item);continue
-        for poly in polygons(LineString(item['points']).buffer(item.get('width',.1)/2,cap_style=1,join_style=1)):
-            out.append(dict(item,type='polygon',points=[list(q) for q in poly.exterior.coords][:-1],fill=item['stroke'],stroke=None))
+        # The rounded outline of one safety line depends on that line alone.
+        out.extend(solid(item) if scene is None else recall(scene,'solid_safety',lambda:solid(item),kinds=None,inputs=(item,)))
     return out
 
 def scale(scene,roots,box,target):

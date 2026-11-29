@@ -47,8 +47,11 @@ def interrupt(scene,items,generated):
                 and (a or {}).get('props',{}).get('sign_role23')!='NO_ENTRY_BOARD'):
             if a or item.get('stroke') or item.get('fill') in (YELLOW,WHITE):continue
         if item['type']!='line' or len(item['points'])<2:out.append(item);continue
+        yellow=item.get('stroke')==YELLOW and (not key or key in guides)
+        # Only guidance and runway centre lines can be cut; every other line passes through untouched.
+        if not yellow and key!='RWY_CENTER':out.append(item);continue
         line=LineString(item['points']);cut=[]
-        if item.get('stroke')==YELLOW and (not key or key in guides):
+        if yellow:
             half=item.get('width',.15)/2
             for oid,expanded in nearby(line,half):
                 if oid==item.get('oid'):continue

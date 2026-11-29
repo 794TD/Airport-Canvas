@@ -40,7 +40,8 @@ def surface_geometry(scene):
     cached=getattr(scene,'_surface_geometry49',None)
     if not scene._transaction_depth and cached and cached[0]==key:
         return cached[1]
-    surfaces=_build_surface_geometry(scene)
+    from frame_memo import recall,OBJECT_KINDS,PAVEMENT_FREE
+    surfaces=recall(scene,'surface_geometry',lambda:_build_surface_geometry(scene),kinds=OBJECT_KINDS,sections=PAVEMENT_FREE)
     if not scene._transaction_depth:scene._surface_geometry49=(key,surfaces)
     return surfaces
 
@@ -282,8 +283,12 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
             out[-1]['continuous_pavement']=True
     from roads10 import paint as road_paint
     from geometry11 import road_bend_patches, clip_extras
-    road_patches=road_bend_patches(scene)
-    for item in clip_extras(scene,road_patches)+__import__('bridge_snap20_5').road_on_apron(scene,road_patches):
+    from frame_memo import recall,digest,OBJECT_KINDS,PAVEMENT_FREE
+    def road_surfaces():
+        road_patches=road_bend_patches(scene)
+        return clip_extras(scene,road_patches)+__import__('bridge_snap20_5').road_on_apron(scene,road_patches)
+    # Road pavement outside its plain corridors follows roads, aprons and runways only.
+    for item in recall(scene,'road_surfaces',road_surfaces,kinds=OBJECT_KINDS,sections=PAVEMENT_FREE):
         out.append(dict(item,draw_band='surface') if item['type']=='polygon' and item.get('fill') else item)
     from project10 import stopways
     for runway in runways:
@@ -341,6 +346,16 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
             if abs(dx)>rx or abs(dy)>ry:continue
             if abs(dx*ux+dy*uy)<half and abs(-dx*uy+dy*ux)<span:return True
         return False
+    box_bounds=[]
+    def boxes_near(a,b):
+        """Pavement boxes whose 2 m margin a straight span can reach, in list order."""
+        if not box_bounds:
+            import numpy as np
+            box_bounds.append(np.array([item[1:] for item in boxes],dtype=float).reshape(-1,4))
+        x0,x1=sorted((a[0],b[0]));y0,y1=sorted((a[1],b[1]));bounds=box_bounds[0]
+        # Half a metre wider than the margin, so the exact interval test below decides every close call.
+        near=(bounds[:,0]<=x1+2.5)&(bounds[:,2]>=x0-2.5)&(bounds[:,1]<=y1+2.5)&(bounds[:,3]>=y0-2.5)
+        return [boxes[index] for index in near.nonzero()[0].tolist()]
     def clipped(oid,pts,blocked,color=COLORS['marking'],width=.15,dash=None,probe_offset=None):
         path=g.PathIndex(pts);length=path.length
         if length<.01:return
@@ -353,7 +368,7 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
         if len(pts)==2 and length>80:
             # Most long straight spans cannot intersect any blocker. Sample only
             # the broad-phase intervals around other pavement/holding/junctions.
-            regions=[(x0-2,y0-2,x1+2,y1+2) for s,x0,y0,x1,y1 in boxes if s['oid']!=oid]
+            regions=[(x0-2,y0-2,x1+2,y1+2) for s,x0,y0,x1,y1 in boxes_near(pts[0],pts[1]) if s['oid']!=oid]
             for r in runways:
                 if r['id']!=oid:
                     poly=g.rectangle(r['points'],r['props']['width']+.5);regions.append((min(p[0] for p in poly)-2,min(p[1] for p in poly)-2,max(p[0] for p in poly)+2,max(p[1] for p in poly)+2))
@@ -392,6 +407,22 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
                 chunk.append(q)
             previous=(station,q,hidden)
         flush()
+    from frame_memo import recall,digest
+    clip_key=None
+    def clip_cuts(oid):return (straight_cuts[oid],routes[oid]['points']) if oid in straight_cuts else None
+    def clipped_guide(oid,pts,blocked,*style,cuts=None):
+        """A clipped guide line is a function of its path and of the blockers below."""
+        nonlocal clip_key
+        if getattr(scene,'_frame_memo',None) is None:return clipped(oid,pts,blocked,*style)
+        if clip_key is None:
+            clip_key=digest([hold_data,[(s['oid'],x0,y0,x1,y1) for s,x0,y0,x1,y1 in boxes],
+                             [(r['id'],r['points'],r['props']['width']) for r in runways],
+                             [(j['id'],j['assets'],j['point'],scene.data.get('junctions',{}).get(j['id'],{}).get('radius',25)) for j in junctions]])
+        first=len(out)
+        def build():
+            clipped(oid,pts,blocked,*style);return out[first:]
+        lines=recall(scene,'clipped_guide',build,kinds=None,inputs=(clip_key,oid,pts,style,cuts))
+        if len(out)==first:out.extend(lines)
     # Runway paint is independent of taxi surface geometry.
     from geometry11 import LineString,Point
     from guidance20 import junction_cuts
@@ -428,7 +459,7 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
             return junction_straight_hidden(aid,q)
         if p.get('center_visible',True):
             first=len(out)
-            clipped(aid,__import__('rules13').asset_guide(scene,a),lambda q:holding_gap(q) or straight_hidden(q),COLORS['white'] if kind=='ROAD' else COLORS['marking'],.15,[1,1] if kind=='ROAD' else None)
+            clipped_guide(aid,__import__('rules13').asset_guide(scene,a),lambda q:holding_gap(q) or straight_hidden(q),COLORS['white'] if kind=='ROAD' else COLORS['marking'],.15,[1,1] if kind=='ROAD' else None,cuts=('cut',clip_cuts(aid)))
             for item in out[first:]:item['chart_taxi_owners']=(aid,)
             if p.get('rapid_exit') or p.get('rapid_drawn_axis56'):
                 for item in out[first:]:item['rapid_runway_guide']=True
@@ -465,7 +496,7 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
                 if direction in (-1,1) and key=='to':direction=-direction
                 painted=extend_runway_guidance(scene,painted,a,index,direction_hint=direction,rapid=rapid)
         first=len(out)
-        clipped(mid,painted,lambda q:holding_gap(q) or junction_straight_hidden(mid,q),COLORS['white'] if m['role']=='PUSHBACK' else COLORS['marking'],.15,[1,1] if m['role']=='PUSHBACK' else None)
+        clipped_guide(mid,painted,lambda q:holding_gap(q) or junction_straight_hidden(mid,q),COLORS['white'] if m['role']=='PUSHBACK' else COLORS['marking'],.15,[1,1] if m['role']=='PUSHBACK' else None,cuts=('cut',clip_cuts(mid)))
         if m['role']!='PUSHBACK':
             for item in out[first:]:item['chart_taxi_owners']=(mid,)
         if m.get('geometry')=='RAPID':
@@ -477,25 +508,29 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
             if (m.get('join_reverse_visible',True)
                     and mid not in closed_routes and port['asset'] not in closed_routes):
                 first=len(out)
-                clipped(branch['oid'],branch['points'],holding_gap)
+                clipped_guide(branch['oid'],branch['points'],holding_gap)
                 for item in out[first:]:item['chart_taxi_owners']=(mid,port['asset'])
     for j in junctions:
         for guide in junction_guides.get(j['id'],()):
             points=junction_guide_path(scene,j,guide)
             first=len(out)
-            clipped(j['id'],points,holding_gap)
+            clipped_guide(j['id'],points,holding_gap)
             for item in out[first:]:item['chart_taxi_owners']=tuple(j['assets'])
             if any(scene.assets.get(aid,{}).get('kind')=='RUNWAY' for aid in j['assets']):
                 for item in out[first:]:item['runway_junction_guide32']=True
     if chart_guides:return [item for item in out if item.get('chart_taxi_owners')]
+    def mark_items(a):
+        # Hatched apron marks are slow to draw and depend on nothing but the mark itself.
+        if CATALOG.get(a['props'].get('mark_type'),{}).get('renderer')!='apron':return primitives(a)
+        return recall(scene,'apron_mark',lambda:primitives(a),kinds=None,inputs=(a,))
     for aid,a in generated.items():
         if not facilities and a['props']['mark_type'] in ('HOLD_A','HOLD_B','TWY_ENHANCED','MANDATORY'):continue
         if a['props']['mark_type']=='TWY_ENHANCED':
             out.extend(__import__('enhanced19').render(scene,a))
         elif a['props']['mark_type']=='TWY_CENTER':
             for item in primitives(a):
-                clipped(aid,item['points'],holding_gap,item['stroke'],item['width'],item.get('dash'))
-        else:out.extend(primitives(a))
+                clipped_guide(aid,item['points'],holding_gap,item['stroke'],item['width'],item.get('dash'))
+        else:out.extend(mark_items(a))
     from automatic_markings import entry_mark_hidden
     manual_signs=None
     for aid,a in scene.assets.items():
@@ -505,7 +540,7 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
             if manual_signs is None:manual_signs=signs.routes(scene)
             mark=signs.resolve(scene,a,manual_signs)
             if mark:out.extend(primitives(mark))
-        elif a['kind']=='MARKING':out.extend(__import__('enhanced19').render(scene,a) if a['props']['mark_type']=='TWY_ENHANCED' else primitives(a))
+        elif a['kind']=='MARKING':out.extend(__import__('enhanced19').render(scene,a) if a['props']['mark_type']=='TWY_ENHANCED' else mark_items(a))
         elif a['kind']=='CLOSED_AREA':poly(aid,a['points'],None,COLORS['closed'],.5,[3,2])
 
         if labels and a['kind']!='MARKING':
@@ -530,6 +565,16 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
                 else:out.append(item)
     from shoulders17 import bars as shoulder_stripes
     from geometry11 import taxi_edges,runway_edges
+    from frame_memo import recall,digest,OBJECT_KINDS,PAVEMENT_FREE
+    if getattr(scene,'_frame_memo',None) is not None:
+        # Edge paint only follows pavement; stands, buildings and loose marks leave it unchanged.
+        surface_key=digest(surfaces);hold_key=digest(holds)
+        def shoulder_stripes(scene,surfaces,build=shoulder_stripes):
+            return recall(scene,'shoulder_stripes',lambda:build(scene,surfaces),kinds=('STAND','EQUIPMENT'),sections=PAVEMENT_FREE,inputs=(surface_key,))
+        def taxi_edges(scene,surfaces,holds,build=taxi_edges):
+            return recall(scene,'taxi_edges',lambda:build(scene,surfaces,holds),kinds=OBJECT_KINDS,sections=PAVEMENT_FREE,inputs=(surface_key,hold_key))
+        def runway_edges(scene,surfaces,build=runway_edges):
+            return recall(scene,'runway_edges',lambda:build(scene,surfaces),kinds=OBJECT_KINDS,sections=PAVEMENT_FREE,inputs=(surface_key,))
     if getattr(scene,'multicore_enabled',True) and len(surfaces['pavement'])>=500:
         from concurrent.futures import ThreadPoolExecutor
         # All three GEOS passes read the same immutable surface snapshot.
@@ -558,7 +603,7 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
     from stand_overlap9 import dash_stand_overlaps
     out=dash_stand_overlaps(scene,paint_boundaries(merge_work_zone_outlines(scene,out,markings),markings),markings)
     out=clip_work_zones_at_stands(out,markings,(
-        a['points'] for a in scene.assets.values() if a['props'].get('building_role19')=='BRIDGE'))
+        a['points'] for a in scene.assets.values() if a['props'].get('building_role19')=='BRIDGE'),scene)
     out=outline_work_zones(scene,out,markings)
     out=clip_merged_stand_lines(scene,out,markings)
     out.extend(taxi_ink)
@@ -569,7 +614,7 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
     out=__import__('roads11').separate_marks(scene,out,generated)
     from marks11 import finalize_items
     out=__import__('layout14').clip_apron_edges(scene,out,generated)
-    out=__import__('layout14').solid_safety(out)
+    out=__import__('layout14').solid_safety(out,scene)
     if scene.data['meta'].get('hide_boards21_2'):
         out=[item for item in out if not item.get('sign_board21_2')]
     rendered=__import__('model20').apron_colors(scene,finalize_items(scene,runway_priority(scene,style_items(scene,interrupt_paint(scene,runway_priority(scene,__import__('rules13').closure_items(scene,out,generated),generated),generated),generated),generated),generated)+__import__('terminal19').items(scene))
@@ -582,8 +627,13 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
                     if item.get('sign_board21_2') and any(overrides.get(item['oid'],{}).get(key)
                            for key in ('sign_fixed_pose','hp_fixed_pose'))
                     else item for item in rendered]
-        rendered=clear_boards(rendered,mask)
-        if board_enlarged:rendered=project_augmentation(scene,rendered,mask)
+        from boards24 import layout_faces
+        mask_key=digest(mask.wkb) if getattr(scene,'_frame_memo',None) is not None else None
+        def board_layout(groups,mask,**options):
+            # Packing boards against the pavement edge depends on nothing else in the scene.
+            return recall(scene,'board_layout',lambda:layout_faces(groups,mask,**options),kinds=None,inputs=(mask_key,groups,options))
+        rendered=clear_boards(rendered,mask,board_layout)
+        if board_enlarged:rendered=project_augmentation(scene,rendered,mask,board_layout)
     from paint12 import top_runway_paint
     items=top_runway_paint(scene,rendered,generated)
     from papi21 import plan_items

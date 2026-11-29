@@ -38,16 +38,25 @@ def polygons(geometry):return parts(geometry,('Polygon',))
 
 def ownership_vertices(coords,routes):
     """Keep short numbered segments selectable after a geometric union."""
+    import numpy as np
     endpoints=[a['points'][i] for a in routes for i in (0,-1)]
-    result=[]
-    for p,q in zip(coords,coords[1:]):
-        dx,dy=q[0]-p[0],q[1]-p[1];length2=dx*dx+dy*dy
-        cuts={0.,1.}
-        if length2>1e-12:
-            for e in endpoints:
-                t=((e[0]-p[0])*dx+(e[1]-p[1])*dy)/length2
-                if 1e-8<t<1-1e-8:cuts.add(t)
-        result.extend([[p[0]+t*dx,p[1]+t*dy] for t in sorted(cuts)[:-1]])
+    result=[];count=len(coords)-1
+    if count>0:
+        # Every route end is projected on every boundary segment. The arrays repeat
+        # the scalar arithmetic operation for operation, a block of segments at a time.
+        ex=np.array([e[0] for e in endpoints],dtype=float);ey=np.array([e[1] for e in endpoints],dtype=float)
+        xy=np.array([c[:2] for c in coords],dtype=float)
+        step=max(1,1000000//max(1,len(endpoints)))
+        for start in range(0,count,step):
+            size=min(step,count-start)
+            px=xy[start:start+size,:1];py=xy[start:start+size,1:2]
+            dx=xy[start+1:start+size+1,:1]-px;dy=xy[start+1:start+size+1,1:2]-py;length2=dx*dx+dy*dy
+            with np.errstate(divide='ignore',invalid='ignore'):t=((ex-px)*dx+(ey-py)*dy)/length2
+            keep=(t>1e-8)&(t<1-1e-8)&(length2>1e-12)
+            values=t[keep].tolist();bounds=np.searchsorted(keep.nonzero()[0],np.arange(size+1)).tolist()
+            for k in range(size):
+                p=coords[start+k];q=coords[start+k+1];sx,sy=q[0]-p[0],q[1]-p[1];lo,hi=bounds[k],bounds[k+1]
+                result.extend([[p[0]+cut*sx,p[1]+cut*sy] for cut in (sorted({0.,*values[lo:hi]}) if hi>lo else (0.,))])
     if coords:result.append(list(coords[-1]))
     return result
 

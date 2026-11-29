@@ -260,6 +260,12 @@ def fillets(scene,junction,outer=False):
     return patches
 
 def turn_guides(scene,junction,visible_only=True,endpoint_budgets=None):
+    if endpoint_budgets is not None:return build_turn_guides(scene,junction,visible_only,endpoint_budgets)
+    from frame_memo import recall,OBJECT_KINDS,PAVEMENT_FREE
+    # Turn guides follow the crossing routes and the junction settings, never the objects placed on them.
+    return recall(scene,'turn_guides',lambda:build_turn_guides(scene,junction,visible_only),kinds=OBJECT_KINDS,sections=PAVEMENT_FREE,inputs=(junction,visible_only))
+
+def build_turn_guides(scene,junction,visible_only=True,endpoint_budgets=None):
     routes=route_objects(scene)
     a,b=[routes[aid] for aid in junction['assets']]
     def rapid_exit(route):

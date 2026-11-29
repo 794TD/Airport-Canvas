@@ -25,6 +25,12 @@ class AirportApp(Editor20):
         config=read(self._preferences34)
         try:self.multicore_enabled=config.getboolean('editing','multicore_enabled',fallback=True)
         except ValueError:self.multicore_enabled=True
+        # No menu entry: set incremental_frames=False under [editing] to rebuild every frame in full.
+        try:self.incremental_frames=config.getboolean('editing','incremental_frames',fallback=True)
+        except ValueError:self.incremental_frames=True
+        # verify_frames=True confirms every reused frame against a full rebuild while the editor is idle.
+        try:self.verify_frames=config.getboolean('editing','verify_frames',fallback=False)
+        except ValueError:self.verify_frames=False
         try:
             styles=json.loads(config.get('display','stand_zone_style',fallback='{}'))
             self._stand_zone_style=styles if isinstance(styles,dict) else {}

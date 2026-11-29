@@ -1,7 +1,7 @@
 """Shared editor geometry, apron appearance, gate clearances and sign sizing."""
 import math,copy
 import scene_geometry as g
-from geometry11 import Point,LineString,Polygon,polygon,polygons,unary_union
+from geometry11 import Point,LineString,Polygon,polygon,polygons,unary_union,STRtree
 TAXIS=('TAXIWAY','APRON_TAXIWAY','STAND_TAXILANE')
 
 def axis(scene,aid):
@@ -68,6 +68,21 @@ def apron_colors(scene,items):
     aprons=[(polygon(a['points']),a['props'].get('pavement_color','#9199a1')) for a in scene.assets.values() if a['kind']=='APRON' and not a['props'].get('turn_pad')]
     if not aprons:return items
     routes=axes(scene);out=[]
+    from frame_memo import recall,digest
+    apron_key=digest([(a['points'],a['props'].get('pavement_color','#9199a1')) for a in scene.assets.values() if a['kind']=='APRON' and not a['props'].get('turn_pad')])
+    tree=[]
+    def tint(item):
+        parts=[];remaining=polygon(item['points'])
+        if not tree:tree.append(STRtree([area for area,_ in aprons]))
+        # Only aprons whose bounds meet the piece can intersect it; they keep their order.
+        for index in sorted(tree[0].query(remaining).tolist()):
+            area,color=aprons[index]
+            if not remaining.intersects(area):continue
+            inside=remaining.intersection(area)
+            for part in polygons(inside):parts.append(dict(item,points=[list(q) for q in part.exterior.coords][:-1],fill=color,apron_color20=True))
+            remaining=remaining.difference(area)
+        for part in polygons(remaining):parts.append(dict(item,points=[list(q) for q in part.exterior.coords][:-1]))
+        return parts
     for item in items:
         oid=item.get('oid','');a=routes.get(oid)
         if not a and oid.startswith('J:'):
@@ -76,13 +91,8 @@ def apron_colors(scene,items):
         if not a and ':' in oid:a=routes.get(oid.split(':')[0])
         if not a or a['kind'] in ('RUNWAY','ROAD') or item.get('road_priority20_5') or not a['props'].get('inherit_apron_color20',True) or item['type']!='polygon' or not item.get('fill') or item.get('black_underlay') or item.get('fill') not in ('#737b83',a['props'].get('pavement_color')):
             out.append(item);continue
-        remaining=polygon(item['points'])
-        for area,color in aprons:
-            if not remaining.intersects(area):continue
-            inside=remaining.intersection(area)
-            for part in polygons(inside):out.append(dict(item,points=[list(q) for q in part.exterior.coords][:-1],fill=color,apron_color20=True))
-            remaining=remaining.difference(area)
-        for part in polygons(remaining):out.append(dict(item,points=[list(q) for q in part.exterior.coords][:-1]))
+        # How one pavement piece splits over the aprons depends on the piece and the aprons alone.
+        out.extend(recall(scene,'apron_tint',lambda:tint(item),kinds=None,inputs=(apron_key,item)))
     return out
 
 def bridge_clearances(scene):

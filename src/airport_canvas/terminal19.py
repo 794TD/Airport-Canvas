@@ -230,8 +230,20 @@ def other_building_label(asset):
 
 
 def items(scene, *, building_ids=None):
-    result=[]
     structures=buildings(scene) if building_ids is None else [scene.assets[oid] for oid in building_ids]
+    if building_ids is not None:return structure_items(structures,False)
+    from frame_memo import recall
+    # Building fills, outlines and labels follow the buildings alone.
+    result=recall(scene,'building_items',lambda:structure_items(structures,True),kinds=None,inputs=(structures,))
+    # Roof indication remains open so the stand guidance stays readable.
+    for a in scene.assets.values():
+        if a['kind']=='STAND' and a['props'].get('hangar19'):
+            from stand13 import safety
+            shape=polygon(safety(scene,a));x0,y0,x1,y1=shape.bounds;pts=[[x0,y0],[x1,y0],[x1,y1],[x0,y1]];result += [dict(type='polygon',oid=a['id'],points=pts,fill=None,stroke='#405665',width=.4,hangar19=True),dict(type='line',oid=a['id'],points=[[x0,(y0+y1)/2],[x1,(y0+y1)/2]],stroke='#405665',width=.4,hangar19=True)]
+    return result
+
+def structure_items(structures,outlined):
+    result=[]
     for a in structures:
         p=a['props'];role=p['building_role19'];fill={'TERMINAL':'#bfd1de','PIER':'#d1dce5','BRIDGE':'#a4bccb','OTHER':'#c9c2b9'}[role];result.append(dict(type='polygon',oid=a['id'],points=a['points'],fill=p.get('building_color19',fill),stroke='#ffffff' if role=='BRIDGE' and p.get('white_outline',False) else None,width=.35,building19=True));q=polygon(a['points']).centroid;label=p.get('terminal_number19','') if role in ('TERMINAL','OTHER') else p.get('bridge_number19','') if role=='BRIDGE' else ''
         if role=='OTHER':
@@ -239,14 +251,8 @@ def items(scene, *, building_ids=None):
                 result.append(dict(type='text',oid=a['id'],points=[point],text=line,fill='#15354b',
                                    size=size,rotation=0,world_text=True,building19=True))
         elif label:result.append(dict(type='text',oid=a['id'],points=[[q.x,q.y]],text=label,fill='#15354b',size=p.get('building_text_height20_3',4 if role=='BRIDGE' else 10),rotation=0,world_text=True,building19=True))
-    if building_ids is not None:return result
-    labels=[i for i in result if i['type']=='text'];result=[i for i in result if i['type']!='text']+__import__('terminal_style20_3').outlines(structures)+labels
-    # Roof indication remains open so the stand guidance stays readable.
-    for a in scene.assets.values():
-        if a['kind']=='STAND' and a['props'].get('hangar19'):
-            from stand13 import safety
-            shape=polygon(safety(scene,a));x0,y0,x1,y1=shape.bounds;pts=[[x0,y0],[x1,y0],[x1,y1],[x0,y1]];result += [dict(type='polygon',oid=a['id'],points=pts,fill=None,stroke='#405665',width=.4,hangar19=True),dict(type='line',oid=a['id'],points=[[x0,(y0+y1)/2],[x1,(y0+y1)/2]],stroke='#405665',width=.4,hangar19=True)]
-    return result
+    if not outlined:return result
+    labels=[i for i in result if i['type']=='text'];return [i for i in result if i['type']!='text']+__import__('terminal_style20_3').outlines(structures)+labels
 def checks(scene):
     result=[]
     for a in buildings(scene):

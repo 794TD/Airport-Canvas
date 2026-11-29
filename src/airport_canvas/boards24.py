@@ -26,17 +26,21 @@ def pavement(scene,surfaces=None):
         from scene_render import surface_geometry
         surfaces=surface_geometry(scene)
     from geometry11 import road_union
-    shapes=[polygon(e['points']) for e in surfaces['pavement']+surfaces['shoulders']]
-    import scene_geometry as g
-    for runway in surfaces['runways']:
-        u=g.unit(*runway['points'])
-        for end,index,sign in (('a',0,-1),('b',-1,1)):
-            length=runway['props'].get('stopway_'+end,0)
-            if length:
-                start=runway['points'][index]
-                finish=[start[k]+sign*u[k]*length for k in (0,1)]
-                shapes.append(polygon(g.rectangle([start,finish],runway['props']['width'])))
-    result=unary_union([*shapes,road_union(scene)],grid_size=.0001)
+    def build():
+        shapes=[polygon(e['points']) for e in surfaces['pavement']+surfaces['shoulders']]
+        import scene_geometry as g
+        for runway in surfaces['runways']:
+            u=g.unit(*runway['points'])
+            for end,index,sign in (('a',0,-1),('b',-1,1)):
+                length=runway['props'].get('stopway_'+end,0)
+                if length:
+                    start=runway['points'][index]
+                    finish=[start[k]+sign*u[k]*length for k in (0,1)]
+                    shapes.append(polygon(g.rectangle([start,finish],runway['props']['width'])))
+        return unary_union([*shapes,road_union(scene)],grid_size=.0001)
+    from frame_memo import recall,OBJECT_KINDS,PAVEMENT_FREE
+    result=recall(scene,'board_pavement',build,kinds=OBJECT_KINDS,sections=PAVEMENT_FREE,
+                  inputs=(surfaces['pavement'],surfaces['shoulders'],surfaces['runways']))
     if not scene._transaction_depth:scene._board_pavement24=(key,result)
     return result
 
@@ -125,7 +129,7 @@ def shift_face(items,offset):
                                      item.get('board_layout_delta',(0,0))[1]+dy)) for item in items]
 
 
-def clear_boards(items,mask):
+def clear_boards(items,mask,layout_faces=layout_faces):
     groups=group_faces(items)
     groups=dict(sorted(groups.items(),key=lambda row:(':NO_ENTRY_BOARD:' not in row[0],
                                                      row[0].startswith('AUTO:'))))
@@ -152,7 +156,7 @@ def scale_face(items,factor):
     return result
 
 
-def project_augmentation(scene,items,mask):
+def project_augmentation(scene,items,mask,layout_faces=layout_faces):
     from scene_render import bounds
     x0,y0,x1,y1=bounds(scene)
     configured=scene.data["meta"].get("board_enlarge_factor")

@@ -73,6 +73,13 @@ def refresh_attachments(scene,aid):
 def generated(scene):
     cache=getattr(scene,'_road_signs11',None)
     if cache and cache[0]==scene.revision and not scene._transaction_depth:return copy.deepcopy(cache[1])
+    from frame_memo import recall,PAVEMENT_FREE
+    # Jet-blast warnings follow the roads and the aircraft routes they cross, not stands or buildings.
+    out=recall(scene,'road_signs',lambda:build_generated(scene),kinds=('STAND','EQUIPMENT'),sections=PAVEMENT_FREE)
+    if not scene._transaction_depth:scene._road_signs11=(scene.revision,copy.deepcopy(out))
+    return out
+
+def build_generated(scene):
     from roads10 import roads,lane_pose
     from automatic_markings import synthetic
     out={}
@@ -96,7 +103,6 @@ def generated(scene):
                     if any(v['other']['kind']=='ROAD' and abs(s-v['station'])<v['half']+3 for v in intersections(scene,a)):continue
                     q,u=lane_pose(scene,a,s,lane);p=size_props('JET_BLAST',a['props']['width']/2)
                     mark=synthetic(a['id'],'JET_BLAST',[q,[q[k]+u[k]*10 for k in (0,1)]],f'JET:{i}:{lane}',road_id=a['id'],road_station=s,lane_side=lane,**p);out[mark['id']]=mark;taken.append((s,'JET_BLAST'));break
-    if not scene._transaction_depth:scene._road_signs11=(scene.revision,copy.deepcopy(out))
     return out
 
 def arrow(owner,q,u,width=1.2,length=4.,turns=None):
@@ -114,14 +120,21 @@ def arrow(owner,q,u,width=1.2,length=4.,turns=None):
     return dict(type='polygon',oid=owner,points=[[q[k]+u[k]*x+v[k]*y for k in (0,1)] for x,y in local],fill='#ffffff',road_arrow11=True)
 
 def paint(scene,stand_designs=None):
+    from roads10 import roads
+    if not roads(scene):return []
+    from roads18 import checker_mask
+    from frame_memo import recall,digest,PAVEMENT_FREE
+    aircraft=checker_mask(scene,stand_designs)
+    # Stands and buildings reach road paint only through the checker zone of lead-in lines crossing a road.
+    return recall(scene,'road_paint',lambda:paint_under(scene,aircraft),kinds=('STAND','EQUIPMENT'),sections=PAVEMENT_FREE,inputs=(digest(aircraft.wkb),))
+
+def paint_under(scene,aircraft):
     from geometry11 import road_union,aircraft_union,LineString,Point,polygon,unary_union,lines,polygons
     from roads10 import roads,lane_pose
     from automatic_markings import synthetic
     from marking_catalog import primitives
     aa=roads(scene)
-    if not aa:return []
-    from roads18 import checker_mask
-    union=road_union(scene);aircraft=checker_mask(scene,stand_designs);out=[]
+    union=road_union(scene);out=[]
     axes=[LineString(road['points']) for road in aa]
     def owner(point):
         query=Point(point)
@@ -263,20 +276,28 @@ def separate_marks(scene,items,generated):
 
     blocked = []
     hidden = set()
+    def reserved(shape):
+        # Shapes whose boxes miss cannot intersect; only the rest need the exact test.
+        if shape.is_empty:return False
+        x0,y0,x1,y1 = shape.bounds
+        return any(a<=x1 and c>=x0 and b<=y1 and d>=y0 and shape.intersects(old) for old,(a,b,c,d) in blocked)
+    def reserve(shape):
+        clear = shape.buffer(.25)
+        blocked.append((clear,clear.bounds if not clear.is_empty else (math.inf,math.inf,-math.inf,-math.inf)))
     priority = {'PEDESTRIAN':0,'ROAD_STOP':1,'SPEED':2,'JET_BLAST':3,'ROAD_ARROW':4}
     order = sorted(marks,key=lambda oid:(oid not in scene.assets,
                    priority[(scene.assets.get(oid) or generated[oid])['props']['mark_type']]))
     for oid in order:
         indices = marks[oid]
         shape = unary_union([footprint(items[index]) for index in indices])
-        if oid not in scene.assets and any(shape.intersects(old) for old in blocked):
+        if oid not in scene.assets and reserved(shape):
             hidden.update(indices)
         else:
-            blocked.append(shape.buffer(.25))
+            reserve(shape)
     for index in arrows:
         shape = footprint(items[index])
-        if any(shape.intersects(old) for old in blocked):
+        if reserved(shape):
             hidden.add(index)
         else:
-            blocked.append(shape.buffer(.25))
+            reserve(shape)
     return [item for index,item in enumerate(items) if index not in hidden]

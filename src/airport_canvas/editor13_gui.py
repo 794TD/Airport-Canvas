@@ -33,11 +33,23 @@ class Editor13(Editor12):
         self.migrate13(self.scene);return super().refresh()
     def update_title(self):
         super().update_title();self.title(self.title().replace('12.0','13.0'))
+    def stand_group_of13(self,a):
+        root=self.scene.assets.get(a.get('owner'))
+        return root['props'].get('stand_group13') if root and root['kind']=='STAND' else None
+    def auto_tree_parent(self,a,entries):
+        # Marks of a grouped stand are listed under the group from the start, not moved there after every frame.
+        gid=self.stand_group_of13(a)
+        return gid if gid and gid in entries else super().auto_tree_parent(a,entries)
     def sync_tree(self):
         super().sync_tree()
+        tails={}
         for oid,a in self.auto_assets.items():
-            root=self.scene.assets.get(a.get('owner'));gid=root['props'].get('stand_group13') if root and root['kind']=='STAND' else None
-            if gid and self.tree.exists(gid) and self.tree.exists(oid):self.tree.move(oid,gid,'end')
+            gid=self.stand_group_of13(a)
+            if gid and self.tree.exists(gid) and self.tree.exists(oid):tails.setdefault(gid,[]).append(oid)
+        for gid,tail in tails.items():
+            # They close the group in mark order; rows already in place are left alone.
+            if list(self.tree.get_children(gid))[-len(tail):]!=tail:
+                for oid in tail:self.tree.move(oid,gid,'end')
     def tree_select(self,e=None):
         if self._syncing_tree or not self.tree.selection():return
         oid=self.tree.selection()[0]
