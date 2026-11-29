@@ -721,7 +721,10 @@ class AirportApp(Editor20):
                 warnings.warn(f'无法保存习惯设置：{exc}',RuntimeWarning)
         self.clear_recovery()
         self.destroy()
-        if self.__dict__.get('_owns_mainloop'):application().quit()
+        if self.__dict__.get('_owns_mainloop'):
+            # Quitting through Qt tears the process down in an order that crashes on macOS.
+            if sys.platform=='darwin':__import__('macos_support').exit_process()
+            application().quit()
 
     def destroy(self):
         if self._destroyed:return
@@ -1768,5 +1771,7 @@ def main():
         elif args and args!=['--blank']:
             app.open(Path(args[0]).resolve())
     C.QTimer.singleShot(0,open_at_startup)
-    return app.mainloop()
+    code=app.mainloop()
+    if sys.platform=='darwin':__import__('macos_support').exit_process(code)
+    return code
 if __name__=='__main__':main()

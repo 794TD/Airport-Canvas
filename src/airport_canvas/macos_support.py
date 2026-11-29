@@ -129,3 +129,26 @@ def pinch_delta(event):
     from PySide6 import QtCore as C
     if event.gestureType()!=C.Qt.NativeGestureType.ZoomNativeGesture:return None
     return event.value()*120*6
+
+
+def exit_process(code=0):
+    """End the process once the main window has closed, skipping Qt and interpreter teardown.
+
+    Both ways out crash in the app bundle and macOS reports "quit unexpectedly": after Cmd+Q
+    QApplication.quit() re-enters NSApplication.terminate, which calls exit() and destroys a
+    QGraphicsProxyWidget after its scene; after the close button the event loop returns and the
+    last garbage collection of Py_FinalizeEx segfaults. AirportApp.close() has already written
+    preferences and cleared the recovery files, so nothing is lost by leaving directly.
+    """
+    import atexit
+    import threading
+    try:
+        # What finalisation would do first: let a running export and the frame workers finish.
+        threading._shutdown()
+        atexit._run_exitfuncs()
+    except Exception:
+        pass
+    for stream in (sys.stdout,sys.stderr):
+        try:stream.flush()
+        except Exception:pass
+    os._exit(code or 0)
