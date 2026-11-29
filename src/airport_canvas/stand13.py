@@ -237,10 +237,14 @@ def merge_work_zone_outlines(scene,items,marks):
     waiting={oid for oid,p in props.items() if p['mark_type']=='TEMP_WAIT'}
     texts=[(index,item) for index,item in enumerate(items) if item['type']=='text' and item['oid'] in waiting]
     from frame_memo import recall
-    # The merged outline follows the visible work zones, their marks and their labels only.
-    plan=recall(scene,'work_zone_merge',lambda:work_zone_plan(rows,props,texts),kinds=None,inputs=(rows,props,texts))
+    # The merged outline follows the visible work zones, their marks and their labels only. The plan counts
+    # zones and labels among themselves, so it stays valid when other items come or go in front of them.
+    zones=[item for _,item in rows];labels=[item for _,item in texts]
+    plan=recall(scene,'work_zone_merge',lambda:work_zone_plan(zones,props,labels),kinds=None,inputs=(zones,props,labels))
     if plan is None:return items
     replacements,retained_labels,temporary,removed_labels,suppressed=plan
+    replacements={rows[place][0]:parts for place,parts in replacements.items()}
+    retained_labels={texts[place][0] for place in retained_labels}
     return [part for index,item in enumerate(items)
             if (item['type']!='text' or (index in retained_labels if item['oid'] in temporary
                                         else item['oid'] not in removed_labels))
@@ -249,39 +253,58 @@ def merge_work_zone_outlines(scene,items,marks):
 
 
 def work_zone_plan(rows,props,texts):
-    from geometry11 import Point,line_merge,lines,polygon,unary_union
-    zones=[(index,item,shape) for index,item in rows for shape in (polygon(item['points']),) if not shape.is_empty]
+    """Merged outlines, labels and hatches of the work zones; zones and labels are named by their place in `rows` and `texts`."""
+    from geometry11 import Point,STRtree,line_merge,lines,polygon,unary_union
+    zones=[(index,item,shape) for index,item in enumerate(rows) for shape in (polygon(item['points']),) if not shape.is_empty]
     if len(zones)<2:return None
-    boundary=unary_union(shape for _,_,shape in zones).boundary
-    removed_labels={item['oid'] for _,item,shape in zones
-                    if shape.boundary.difference(boundary).length>1e-6}
-    temporary={item['oid']:shape for _,item,shape in zones
+    # Zones that do not meet share no outline, label or hatch. Each group of meeting zones is merged
+    # on its own, so the work grows with the number of zones and not with its square.
+    shapes=[shape for _,_,shape in zones];group=list(range(len(zones)))
+    def root(place):
+        while group[place]!=place:group[place]=group[group[place]];place=group[place]
+        return place
+    for a,b in zip(*STRtree(shapes).query(shapes,predicate='dwithin',distance=.01).tolist()):
+        a,b=root(a),root(b)
+        if a!=b:group[max(a,b)]=min(a,b)
+    clusters={}
+    for place in range(len(zones)):clusters.setdefault(root(place),[]).append(place)
+    marks={oid:dict(props=p) for oid,p in props.items()}
+    replacements={};removed_labels=set();suppressed=set();outline={};stray=[];strokes={}
+    for members in clusters.values():
+        part=[zones[place] for place in members]
+        boundary=unary_union(shape for _,_,shape in part).boundary
+        for place in members:outline[place]=boundary
+        removed_labels.update(item['oid'] for _,item,shape in part
+                              if shape.boundary.difference(boundary).length>1e-6)
+        for index,item,shape in part:
+            edge=boundary.intersection(shape.boundary)
+            replacements[index]=[dict(item,type='line',points=[list(q) for q in line.coords],work_zone_outline=True)
+                                 for line in lines(line_merge(edge))]
+            boundary=boundary.difference(edge)
+        # Outline that matched no zone of its group is drawn below with the first zone of all, as it always was.
+        if not boundary.is_empty:stray.extend(lines(boundary))
+        hatches,hidden=merged_work_zone_hatches(part,marks)
+        suppressed.update(hidden)
+        for index,item,_ in part:strokes[index]=hatches.get(item['oid'],())
+    if stray:
+        index,item,_=zones[0]
+        replacements[index].extend(dict(item,type='line',points=[list(q) for q in line.coords],work_zone_outline=True)
+                                   for line in stray)
+    for index,rows in strokes.items():replacements[index].extend(rows)
+    temporary={item['oid']:place for place,(_,item,shape) in enumerate(zones)
                if props[item['oid']]['mark_type']=='TEMP_WAIT'}
     from shapely.ops import nearest_points
     retained_labels=set()
     seen=set()
-    for index,item in texts:
+    for index,item in enumerate(texts):
         if item['oid'] not in temporary:continue
-        point=Point(item['points'][0])
-        _,edge_point=nearest_points(point,temporary[item['oid']].boundary)
-        if boundary.distance(edge_point)>1e-6:continue
+        point=Point(item['points'][0]);place=temporary[item['oid']]
+        _,edge_point=nearest_points(point,shapes[place].boundary)
+        if outline[place].distance(edge_point)>1e-6:continue
         key=(round(point.x,3),round(point.y,3),item['text'],item.get('rotation',0)%180)
         if key not in seen:
             retained_labels.add(index)
             seen.add(key)
-    replacements={}
-    for index,item,shape in zones:
-        edge=boundary.intersection(shape.boundary)
-        replacements[index]=[dict(item,type='line',points=[list(q) for q in line.coords],work_zone_outline=True)
-                             for line in lines(line_merge(edge))]
-        boundary=boundary.difference(edge)
-    if not boundary.is_empty:
-        index,item,_=zones[0]
-        replacements[index].extend(dict(item,type='line',points=[list(q) for q in line.coords],work_zone_outline=True)
-                                   for line in lines(boundary))
-    hatches,suppressed=merged_work_zone_hatches(zones,{oid:dict(props=p) for oid,p in props.items()})
-    for index,item,_ in zones:
-        replacements[index].extend(hatches.get(item['oid'],()))
     return replacements,retained_labels,set(temporary),removed_labels,suppressed
 
 

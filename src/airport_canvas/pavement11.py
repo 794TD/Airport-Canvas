@@ -72,39 +72,79 @@ def trim_shoulders(scene,surfaces):
             else:continue
             for owner in (junction['id'],connector['id']):
                 banks.setdefault(owner,[]).append(plane)
-    bearing=unary_union([polygon(piece['points']) for piece in surfaces['pavement']])
-    envelopes={}
-    result=[]
+    # The pieces of one owner are trimmed together, from the pavement within the shoulder
+    # width of them and the aprons over them; nothing farther away can change the result.
+    import numpy as np
+    from frame_memo import recall,digest
+    def extents(rows):
+        return np.array([(min(p[0] for p in row),min(p[1] for p in row),max(p[0] for p in row),max(p[1] for p in row)) if row else (np.inf,np.inf,-np.inf,-np.inf)
+                         for row in rows],dtype=float).reshape(-1,4)
+    def meeting(limits,x0,y0,x1,y1):
+        return ((limits[:,0]<=x1)&(limits[:,2]>=x0)&(limits[:,1]<=y1)&(limits[:,3]>=y0)).nonzero()[0].tolist()
+    ground=[piece['points'] for piece in surfaces['pavement']];ground_limits=extents(ground)
+    covers=[a['points'] for a in scene.assets.values() if a['kind']=='APRON'];cover_limits=extents(covers)
+    keyed=getattr(scene,'_frame_memo',None) is not None;ground_keys={};cover_keys={};ground_shapes={};cover_shapes={}
+    from shapely import box
+    def cut(store,rows,index,window):
+        """One outline as a shape; a large one is first cut down to the window that is looked at."""
+        if index not in store:store[index]=polygon(rows[index])
+        return store[index] if len(rows[index])<=40 else store[index].intersection(box(*window))
+    def key_of(store,rows,indices):
+        for index in indices:
+            if index not in store:store[index]=digest(rows[index])
+        return digest(b''.join(store[index] for index in indices))
+    groups={}
+    for index,piece in enumerate(surfaces['shoulders']):groups.setdefault(piece['oid'],[]).append(index)
+    trimmed={}
+    for oid,members in groups.items():
+        pieces=[(surfaces['shoulders'][index]['kind'],surfaces['shoulders'][index]['points']) for index in members]
+        planes=[];owner=oid
+        while owner:
+            planes.extend(banks.get(owner,()))
+            owner=owner.rpartition(':')[0]
+        planes.extend((q,edge) for aid,mid,q,edge in constraints if aid in oid or oid.startswith(mid))
+        limit=junction_widths.get(oid.removesuffix(':core'))
+        near=[];under=[];reach=(limit or 0)+1
+        if any(kind not in ('RUNWAY','APRON') for kind,_ in pieces):
+            xs=[p[0] for _,points in pieces for p in points];ys=[p[1] for _,points in pieces for p in points]
+            if xs:
+                window=(min(xs)-reach,min(ys)-reach,max(xs)+reach,max(ys)+reach)
+                under=meeting(cover_limits,min(xs),min(ys),max(xs),max(ys))
+                if limit is not None and limit>0 and any(kind=='FILLET' for kind,_ in pieces):near=meeting(ground_limits,*window)
+        def build():
+            return trim_group(pieces,planes,limit,[cut(ground_shapes,ground,index,window) for index in near],[cut(cover_shapes,covers,index,window) for index in under])
+        found=recall(scene,'shoulder_trim',build,kinds=None,inputs=(pieces,planes,limit,key_of(ground_keys,ground,near),key_of(cover_keys,covers,under))) if keyed else build()
+        for index,rows in zip(members,found):trimmed[index]=rows
+    surfaces['shoulders']=[dict(piece,points=points) for index,piece in enumerate(surfaces['shoulders']) for points in trimmed[index]]
+    return surfaces
+
+def trim_group(pieces,planes,limit,ground,covers):
+    """Shoulder pieces of one owner cut to their banks, to the shoulder band beside the given pavement shapes, and off the given apron shapes."""
+    from geometry11 import polygon,polygons,unary_union
     from shapely.ops import triangulate
-    for piece in surfaces['shoulders']:
-        points=piece['points'];oid=piece['oid']
-        if piece['kind']!='RUNWAY':
-            owner=oid
-            while owner:
-                for start,end in banks.get(owner,()):
-                    points=halfplane(points,start,end)
-                owner=owner.rpartition(':')[0]
-            for aid,mid,q,edge in constraints:
-                if aid in oid or oid.startswith(mid):points=halfplane(points,q,edge)
+    aprons=(covers[0] if len(covers)==1 else unary_union(covers)) if covers else None
+    envelope=None;result=[]
+    for kind,points in pieces:
+        found=[];result.append(found)
+        if kind!='RUNWAY':
+            for start,end in planes:
+                points=halfplane(points,start,end)
                 if not points:break
         if not points:continue
-        if piece['kind'] in ('RUNWAY','APRON'):
-            result.append(dict(piece,points=points))
+        if kind in ('RUNWAY','APRON'):
+            found.append(points)
             continue
         footprint=polygon(points)
-        junction=oid.removesuffix(':core')
-        limit=junction_widths.get(junction)
-        if piece['kind']=='FILLET' and limit is not None:
+        if kind=='FILLET' and limit is not None:
             if limit<=0:continue
             # Independent outer fillets can overshoot at acute or clipped joins.
             # Keep only the configured shoulder band next to the bearing surface.
-            if limit not in envelopes:envelopes[limit]=bearing.buffer(limit)
-            envelope=envelopes[limit]
+            if envelope is None:envelope=unary_union(ground).buffer(limit)
             if not envelope.covers(footprint):footprint=footprint.intersection(envelope)
-        if not aprons.is_empty and footprint.intersects(aprons):
+        if aprons is not None and not aprons.is_empty and footprint.intersects(aprons):
             footprint=footprint.difference(aprons)
         for shape in polygons(footprint):
             parts=[shape] if not shape.interiors else [
                 part for triangle in triangulate(shape) for part in polygons(triangle.intersection(shape))]
-            result.extend(dict(piece,points=[list(q) for q in part.exterior.coords][:-1]) for part in parts)
-    surfaces['shoulders']=result;return surfaces
+            found.extend([list(q) for q in part.exterior.coords][:-1] for part in parts)
+    return result

@@ -86,9 +86,14 @@ def _build_surface_geometry(scene):
     junctions=crossings(scene)
     trims,bands=rounded_terminal_joins(scene,junctions)
     pavement=[];shoulders=[];patches=[]
-    for a in scene.assets.values():
+    from frame_memo import recall,digest
+    # What one asset or one junction adds follows from itself, from every runway and from the aprons
+    # that are cut out of taxi pavement; with those unchanged it is taken from an earlier frame.
+    keyed=getattr(scene,'_frame_memo',None) is not None
+    cutters=(digest(runways),digest(convex_aprons)) if keyed else None
+    def asset_parts(a):
+        pavement=[];shoulders=[]
         kind=a['kind'];p=a['props'];aid=a['id']
-        if kind in ('MARKING','PROTECTION','EQUIPMENT','CLOSED_AREA'):continue
         if kind=='APRON':
             if p.get('turn_pad'):
                 from turn_pad import hull
@@ -101,8 +106,7 @@ def _build_surface_geometry(scene):
                     outer=halfplane(outer,end,[end[0]+v[0],end[1]+v[1]])
                     shoulders.extend(dict(oid=aid,points=poly,kind='APRON') for poly in exclude_runways(outer,runways))
             for poly in exclude_runways(a['points'],runways):pavement.append(dict(oid=aid,points=poly,kind='APRON'))
-            continue
-        if kind=='STAND':continue
+            return pavement,shoulders
         shoulder=shoulder_width(kind,p)
         total=p['width']+2*shoulder
         planes=corridor_caps(a['points'],caps.get(aid,()))
@@ -112,6 +116,15 @@ def _build_surface_geometry(scene):
                              for x in clipped_corridors(points,total,planes,kind))
         pavement.extend(dict(oid=aid,points=x,kind=kind)
                         for x in clipped_corridors(points,p['width'],planes,kind))
+        return pavement,shoulders
+    for a in scene.assets.values():
+        kind=a['kind'];aid=a['id']
+        if kind in ('MARKING','PROTECTION','EQUIPMENT','CLOSED_AREA','STAND'):continue
+        if keyed:
+            pad=scene.assets[a['props']['pad_runway']] if kind=='APRON' and a['props'].get('turn_pad') else None
+            found=recall(scene,'surface_asset',lambda:asset_parts(a),kinds=None,inputs=(a,caps.get(aid,()),trims.get(aid),pad,*cutters))
+        else:found=asset_parts(a)
+        pavement.extend(found[0]);shoulders.extend(found[1])
     for mid,m in scene.movements.items():
         if not m.get('pavement_visible',True):continue
         connector_kind=m.get('taxiway_kind39','CONNECTOR')
@@ -146,7 +159,7 @@ def _build_surface_geometry(scene):
             fill=fork_polygon(scene,m,branch)
             if len(fill)>2:
                 pavement += [dict(oid=mid+':fork',points=x,kind=connector_kind) for x in taxi_parts(fill)]
-    def store_arc(oid,arc,points,planes):
+    def store_arc(patches,oid,arc,points,planes):
         if not planes:
             patches.append(dict(oid=oid,arc=arc,points=points))
             return
@@ -164,7 +177,8 @@ def _build_surface_geometry(scene):
         for piece in lines(route):
             patches.append(dict(oid=oid,arc=[list(q) for q in piece.coords],points=clip_caps(points,planes)))
 
-    for j in junctions:
+    def junction_parts(j):
+        pavement=[];shoulders=[];patches=[]
         if j['id'] in bands:
             band=bands[j['id']]
             for outer,dest in ((False,pavement),(True,shoulders)):
@@ -175,7 +189,7 @@ def _build_surface_geometry(scene):
             shape=terminal_band(*band,False)
             n=len(band[0])
             patches.extend(dict(oid=j['id'],arc=edge,points=shape) for edge in (shape[:n],shape[n:]))
-            continue
+            return pavement,shoulders,patches
         planes=[end[:2] for aid,station in zip(j['assets'],j['stations'])
                 if aid in scene.assets and scene.assets[aid]['kind']=='RUNWAY'
                 and (end:=runway_terminal(scene.assets[aid],station))]
@@ -217,7 +231,13 @@ def _build_surface_geometry(scene):
                        for piece in taxi_parts(clip_caps(shape,planes))]
                 dest=shoulders if outer else pavement
                 dest += [dict(oid=j['id'],points=x,kind='FILLET') for x in parts]
-                if not outer:store_arc(j['id'],p['arc'],p['polygon'],planes)
+                if not outer:store_arc(patches,j['id'],p['arc'],p['polygon'],planes)
+        return pavement,shoulders,patches
+    routes=__import__('pavement_geometry').route_objects(scene)
+    for j in junctions:
+        found=recall(scene,'surface_junction',lambda:junction_parts(j),kinds=None,
+                     inputs=(j,bands.get(j['id']),[routes[aid] for aid in j['assets']],*cutters)) if keyed else junction_parts(j)
+        pavement.extend(found[0]);shoulders.extend(found[1]);patches.extend(found[2])
     # Runways have their own material and are painted last, but taxi pieces have
     # already been subtracted geometrically (tested independently of draw order).
     pavement.sort(key=lambda x:x['kind']=='RUNWAY')
@@ -356,7 +376,47 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
         # Half a metre wider than the margin, so the exact interval test below decides every close call.
         near=(bounds[:,0]<=x1+2.5)&(bounds[:,2]>=x0-2.5)&(bounds[:,1]<=y1+2.5)&(bounds[:,3]>=y0-2.5)
         return [boxes[index] for index in near.nonzero()[0].tolist()]
-    def clipped(oid,pts,blocked,color=COLORS['marking'],width=.15,dash=None,probe_offset=None):
+    hold_bounds=[];runway_regions=[];junction_regions=[]
+    def holds_near(x0,y0,x1,y1):
+        """Rows of hold_data whose gap, with its 2 m sampling margin, can reach a box."""
+        if not hold_bounds:
+            import numpy as np
+            hold_bounds.append(np.array([(x-rx,y-ry,x+rx,y+ry) for x,y,ux,uy,half,span,rx,ry in hold_data],dtype=float).reshape(-1,4))
+        bounds=hold_bounds[0]
+        near=(bounds[:,0]<=x1+2.5)&(bounds[:,2]>=x0-2.5)&(bounds[:,1]<=y1+2.5)&(bounds[:,3]>=y0-2.5)
+        return near.nonzero()[0].tolist()
+    def sampled_spans(oid,pts,length):
+        """Stretches of a long straight span that pass other pavement, a runway, a holding position or its own junctions."""
+        regions=[(x0-2,y0-2,x1+2,y1+2) for s,x0,y0,x1,y1 in boxes_near(pts[0],pts[1]) if s['oid']!=oid]
+        if not runway_regions:
+            runway_regions.append([])
+            for r in runways:
+                poly=g.rectangle(r['points'],r['props']['width']+.5);runway_regions[0].append((r['id'],(min(p[0] for p in poly)-2,min(p[1] for p in poly)-2,max(p[0] for p in poly)+2,max(p[1] for p in poly)+2)))
+            by_asset={};by_id={}
+            for j in junctions:
+                cfg=scene.data.get('junctions',{}).get(j['id'],{});radius=cfg.get('radius',25)*1.4+2;x,y=j['point'];region=(x-radius,y-radius,x+radius,y+radius)
+                by_id.setdefault(j['id'],[]).append(region)
+                for name in set(j['assets']):by_asset.setdefault(name,[]).append(region)
+            junction_regions.append((by_asset,by_id,sorted({len(name) for name in by_id})))
+        regions.extend(region for rid,region in runway_regions[0] if rid!=oid)
+        x0,x1=sorted((pts[0][0],pts[1][0]));y0,y1=sorted((pts[0][1],pts[1][1]))
+        for index in holds_near(x0,y0,x1,y1):
+            x,y,ux,uy,half,span,rx,ry=hold_data[index];regions.append((x-rx-2,y-ry-2,x+rx+2,y+ry+2))
+        by_asset,by_id,sizes=junction_regions[0]
+        # Junctions the span belongs to, and junctions whose id opens its own.
+        regions.extend(by_asset.get(oid,()))
+        for size in sizes:
+            if size<=len(oid):regions.extend(by_id.get(oid[:size],()))
+        active=[]
+        for region in regions:
+            interval=g.segment_box_interval(pts[0],pts[1],region)
+            if interval:active.append((max(0,interval[0]*length),min(length,interval[1]*length)))
+        active.sort();merged=[]
+        for lo,hi in active:
+            if merged and lo<=merged[-1][1]:merged[-1]=(merged[-1][0],max(hi,merged[-1][1]))
+            else:merged.append((lo,hi))
+        return merged
+    def clipped(oid,pts,blocked,color=COLORS['marking'],width=.15,dash=None,probe_offset=None,spans=None):
         path=g.PathIndex(pts);length=path.length
         if length<.01:return
         def state(station):
@@ -368,22 +428,7 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
         if len(pts)==2 and length>80:
             # Most long straight spans cannot intersect any blocker. Sample only
             # the broad-phase intervals around other pavement/holding/junctions.
-            regions=[(x0-2,y0-2,x1+2,y1+2) for s,x0,y0,x1,y1 in boxes_near(pts[0],pts[1]) if s['oid']!=oid]
-            for r in runways:
-                if r['id']!=oid:
-                    poly=g.rectangle(r['points'],r['props']['width']+.5);regions.append((min(p[0] for p in poly)-2,min(p[1] for p in poly)-2,max(p[0] for p in poly)+2,max(p[1] for p in poly)+2))
-            for x,y,ux,uy,half,span,rx,ry in hold_data:regions.append((x-rx-2,y-ry-2,x+rx+2,y+ry+2))
-            for j in junctions:
-                if oid in j['assets'] or oid.startswith(j['id']):
-                    cfg=scene.data.get('junctions',{}).get(j['id'],{});radius=cfg.get('radius',25)*1.4+2;x,y=j['point'];regions.append((x-radius,y-radius,x+radius,y+radius))
-            active=[]
-            for region in regions:
-                interval=g.segment_box_interval(pts[0],pts[1],region)
-                if interval:active.append((max(0,interval[0]*length),min(length,interval[1]*length)))
-            active.sort();merged=[]
-            for lo,hi in active:
-                if merged and lo<=merged[-1][1]:merged[-1]=(merged[-1][0],max(hi,merged[-1][1]))
-                else:merged.append((lo,hi))
+            merged=sampled_spans(oid,pts,length) if spans is None else spans
             stations=[0,length]
             for lo,hi in merged:
                 n=max(1,math.ceil((hi-lo)/1.5));stations.extend(lo+(hi-lo)*i/n for i in range(n+1))
@@ -408,20 +453,21 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
             previous=(station,q,hidden)
         flush()
     from frame_memo import recall,digest
-    clip_key=None
     def clip_cuts(oid):return (straight_cuts[oid],routes[oid]['points']) if oid in straight_cuts else None
     def clipped_guide(oid,pts,blocked,*style,cuts=None):
-        """A clipped guide line is a function of its path and of the blockers below."""
-        nonlocal clip_key
+        """A clipped guide line is a function of its path and of the blockers within its reach."""
         if getattr(scene,'_frame_memo',None) is None:return clipped(oid,pts,blocked,*style)
-        if clip_key is None:
-            clip_key=digest([hold_data,[(s['oid'],x0,y0,x1,y1) for s,x0,y0,x1,y1 in boxes],
-                             [(r['id'],r['points'],r['props']['width']) for r in runways],
-                             [(j['id'],j['assets'],j['point'],scene.data.get('junctions',{}).get(j['id'],{}).get('radius',25)) for j in junctions]])
+        length=g.PathIndex(pts).length
+        if length<.01:return
+        # Holding gaps over the extent of the path and, on a long straight span, the stretches
+        # that get sampled are all it reads besides its own junction cuts.
+        xs=[p[0] for p in pts];ys=[p[1] for p in pts]
+        gaps=[hold_data[index] for index in holds_near(min(xs),min(ys),max(xs),max(ys))]
+        spans=sampled_spans(oid,pts,length) if len(pts)==2 and length>80 else None
         first=len(out)
         def build():
-            clipped(oid,pts,blocked,*style);return out[first:]
-        lines=recall(scene,'clipped_guide',build,kinds=None,inputs=(clip_key,oid,pts,style,cuts))
+            clipped(oid,pts,blocked,*style,spans=spans);return out[first:]
+        lines=recall(scene,'clipped_guide',build,kinds=None,inputs=(gaps,spans,oid,pts,style,cuts))
         if len(out)==first:out.extend(lines)
     # Runway paint is independent of taxi surface geometry.
     from geometry11 import LineString,Point
@@ -572,9 +618,12 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
         def shoulder_stripes(scene,surfaces,build=shoulder_stripes):
             return recall(scene,'shoulder_stripes',lambda:build(scene,surfaces),kinds=('STAND','EQUIPMENT'),sections=PAVEMENT_FREE,inputs=(surface_key,))
         def taxi_edges(scene,surfaces,holds,build=taxi_edges):
-            return recall(scene,'taxi_edges',lambda:build(scene,surfaces,holds),kinds=OBJECT_KINDS,sections=PAVEMENT_FREE,inputs=(surface_key,hold_key))
+            # When pavement changes, only the tiles around the change are worked out again.
+            def tile(values,compute):return recall(scene,'taxi_edge_tile',compute,kinds=None,inputs=values)
+            return recall(scene,'taxi_edges',lambda:build(scene,surfaces,holds,remember=tile),kinds=OBJECT_KINDS,sections=PAVEMENT_FREE,inputs=(surface_key,hold_key))
         def runway_edges(scene,surfaces,build=runway_edges):
-            return recall(scene,'runway_edges',lambda:build(scene,surfaces),kinds=OBJECT_KINDS,sections=PAVEMENT_FREE,inputs=(surface_key,))
+            def strip(values,compute):return recall(scene,'runway_edge',compute,kinds=None,inputs=values)
+            return recall(scene,'runway_edges',lambda:build(scene,surfaces,remember=strip),kinds=OBJECT_KINDS,sections=PAVEMENT_FREE,inputs=(surface_key,))
     if getattr(scene,'multicore_enabled',True) and len(surfaces['pavement'])>=500:
         from concurrent.futures import ThreadPoolExecutor
         # All three GEOS passes read the same immutable surface snapshot.
@@ -619,19 +668,22 @@ def display_list(scene,labels=False,facilities=True,protection=True,board_enlarg
         out=[item for item in out if not item.get('sign_board21_2')]
     rendered=__import__('model20').apron_colors(scene,finalize_items(scene,runway_priority(scene,style_items(scene,interrupt_paint(scene,runway_priority(scene,__import__('rules13').closure_items(scene,out,generated),generated),generated),generated),generated),generated)+__import__('terminal19').items(scene))
     if any(item.get('sign_board21_2') for item in rendered):
-        from boards24 import clear_boards, pavement, project_augmentation
+        from boards24 import clear_boards, ground, project_augmentation
         if board_enlarged is None:board_enlarged=scene.data['meta'].get('enlarge_boards26',False)
-        mask=pavement(scene,surfaces)
+        mask=ground(scene,surfaces)
         overrides = scene.data['generated_overrides']
         rendered = [dict(item,board_pose_locked=True)
                     if item.get('sign_board21_2') and any(overrides.get(item['oid'],{}).get(key)
                            for key in ('sign_fixed_pose','hp_fixed_pose'))
                     else item for item in rendered]
         from boards24 import layout_faces
-        mask_key=digest(mask.wkb) if getattr(scene,'_frame_memo',None) is not None else None
         def board_layout(groups,mask,**options):
-            # Packing boards against the pavement edge depends on nothing else in the scene.
-            return recall(scene,'board_layout',lambda:layout_faces(groups,mask,**options),kinds=None,inputs=(mask_key,groups,options))
+            if getattr(scene,'_frame_memo',None) is None:return layout_faces(groups,mask,**options)
+            # A board is placed from the pavement and the boards within its reach; when
+            # pavement changes somewhere, the boards elsewhere keep their earlier places.
+            def place(values,compute):return recall(scene,'board_place',compute,kinds=None,inputs=values)
+            return recall(scene,'board_layout',lambda:layout_faces(groups,mask,remember=place,**options),
+                          kinds=OBJECT_KINDS,sections=PAVEMENT_FREE,inputs=(surface_key,groups,options))
         rendered=clear_boards(rendered,mask,board_layout)
         if board_enlarged:rendered=project_augmentation(scene,rendered,mask,board_layout)
     from paint12 import top_runway_paint

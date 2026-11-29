@@ -135,12 +135,14 @@ def paint_under(scene,aircraft):
     from marking_catalog import primitives
     aa=roads(scene)
     union=road_union(scene);out=[]
-    axes=[LineString(road['points']) for road in aa]
+    import numpy,shapely
+    axes=numpy.array([LineString(road['points']) for road in aa],dtype=object)
     def owner(point):
         query=Point(point)
-        distances=[axis.distance(query) for axis in axes]
-        nearest=min(distances)
-        candidates=[road for road,d in zip(aa,distances) if d<=nearest+1e-8]
+        # One call measures the point against every road axis.
+        distances=shapely.distance(axes,query)
+        nearest=distances.min()
+        candidates=[aa[index] for index in numpy.nonzero(distances<=nearest+1e-8)[0]]
         if len(candidates)==1:
             return candidates[0]['id']
         return min(candidates,key=lambda road:g.project(road['points'],point)[0])['id']

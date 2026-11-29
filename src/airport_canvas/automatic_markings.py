@@ -129,7 +129,7 @@ def remove_runway_instruction_markings(scene):
 
 def generated_markings(scene,apply_overrides=True,*,stand_designs=None):
     result={}
-    lead_crossings=None
+    lead_crossings=None;plates=None
     def add(owner,key,pts,suffix='',**p):
         a=synthetic(owner,key,pts,suffix,**p);result[a['id']]=a;return a
     for aid,a in scene.assets.items():
@@ -149,7 +149,16 @@ def generated_markings(scene,apply_overrides=True,*,stand_designs=None):
             from stand_profiles import lead_design
             from frame_memo import recall,OBJECT_KINDS
             # A lead-in design follows its own stand and the pavement, never another stand.
-            design=recall(scene,'stand_design',lambda:lead_design(a,scene),kinds=OBJECT_KINDS,own=aid)
+            entry=p.get('entry_asset')
+            if entry in scene.movements:
+                design=recall(scene,'stand_design',lambda:lead_design(a,scene),kinds=OBJECT_KINDS,own=aid)
+            else:
+                # Joined to a taxiway, it reads that taxiway and whether its own number plates are hidden.
+                if plates is None:
+                    plates={}
+                    for oid,row in scene.data['generated_overrides'].items():
+                        if oid.startswith('AUTO:') and ':STAND_NUMBER' in oid:plates.setdefault(oid[5:oid.index(':STAND_NUMBER')],{})[oid]=row
+                design=recall(scene,'stand_design',lambda:lead_design(a,scene),kinds=None,inputs=(a,scene.assets.get(entry),plates.get(aid)))
             if stand_designs is not None:
                 stand_designs[aid]=design
             from stand10 import bridge

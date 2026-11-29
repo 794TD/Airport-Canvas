@@ -45,6 +45,105 @@ def pavement(scene,surfaces=None):
     return result
 
 
+class Ground:
+    """Pavement a board must keep off, read piece by piece around each board.
+
+    Merging every piece into one outline costs more than placing the boards, and
+    the merged outline changes with any piece anywhere. A board only meets the
+    pieces within its own reach.
+    """
+    def __init__(self,load):
+        self.load=load;self.rows=None
+
+    def ready(self):
+        if self.rows is None:
+            import numpy as np
+            rows=[row for row in self.load() if hasattr(row,'geom_type') or len(row)>2]
+            self.limits=np.array([row.bounds if hasattr(row,'geom_type') else
+                                  (min(p[0] for p in row),min(p[1] for p in row),max(p[0] for p in row),max(p[1] for p in row))
+                                  for row in rows],dtype=float).reshape(-1,4)
+            self.shapes={};self.digests={};self.rows=rows
+        return self
+
+    @property
+    def is_empty(self):return not len(self.ready().rows)
+
+    @property
+    def bounds(self):
+        limits=self.ready().limits
+        return (float(limits[:,0].min()),float(limits[:,1].min()),float(limits[:,2].max()),float(limits[:,3].max()))
+
+    def around(self,x0,y0,x1,y1):
+        """Pieces whose extent meets a box, in their own order."""
+        limits=self.ready().limits
+        return ((limits[:,0]<=x1)&(limits[:,2]>=x0)&(limits[:,1]<=y1)&(limits[:,3]>=y0)).nonzero()[0].tolist()
+
+    def key(self,indices):
+        from frame_memo import digest
+        found=[]
+        for index in indices:
+            value=self.digests.get(index)
+            if value is None:
+                row=self.rows[index]
+                value=self.digests[index]=digest(row.wkb if hasattr(row,'geom_type') else row)
+            found.append(value)
+        return digest(b''.join(found))
+
+    def solid(self,indices):
+        """Shapes of the pieces on the drawing grid of the merged outline, where a sliver thinner than the grid is no pavement."""
+        import numpy as np
+        from shapely import prepare,set_precision
+        found=[]
+        for index in indices:
+            if index not in self.shapes:
+                row=self.rows[index]
+                shape=row if hasattr(row,'geom_type') else set_precision(polygon(row),.0001)
+                if shape.is_empty:shape=None
+                else:prepare(shape)
+                self.shapes[index]=shape
+            if self.shapes[index] is not None:found.append(self.shapes[index])
+        shapes=np.empty(len(found),dtype=object);shapes[:]=found
+        return shapes
+
+    def blocked(self,indices,limits):
+        """Which boxes touch one of the pieces."""
+        from shapely import box,intersects
+        return intersects(self.solid(indices)[:,None],box(*limits.T)[None,:]).any(axis=0)
+
+    def clear(self,point,margin):
+        """Whether pavement exists and none of it comes within `margin` of a point."""
+        if self.is_empty:return False
+        from shapely import Point,distance
+        x,y=point
+        return bool((distance(self.solid(self.around(x-margin,y-margin,x+margin,y+margin)),Point(x,y))>=margin).all())
+
+
+def ground(scene,surfaces=None):
+    """Pavement, shoulders, stopways and roads as separate pieces; nothing is built until a board asks."""
+    key=(id(scene.data),scene.revision)
+    cached=getattr(scene,'_board_ground24',None)
+    if not scene._transaction_depth and cached and cached[0]==key:return cached[1]
+    if surfaces is None:
+        from scene_render import surface_geometry
+        surfaces=surface_geometry(scene)
+    def load():
+        import scene_geometry as g
+        from geometry11 import road_union,polygons
+        rows=[e['points'] for e in surfaces['pavement']+surfaces['shoulders']]
+        for runway in surfaces['runways']:
+            u=g.unit(*runway['points'])
+            for end,index,sign in (('a',0,-1),('b',-1,1)):
+                length=runway['props'].get('stopway_'+end,0)
+                if length:
+                    start=runway['points'][index]
+                    finish=[start[k]+sign*u[k]*length for k in (0,1)]
+                    rows.append(g.rectangle([start,finish],runway['props']['width']))
+        return rows+polygons(road_union(scene))
+    result=Ground(load)
+    if not scene._transaction_depth:scene._board_ground24=(key,result)
+    return result
+
+
 def group_faces(items):
     groups={}
     for item in items:
@@ -58,18 +157,27 @@ def face_bounds(items,gap):
     return min(xs)-stroke,min(ys)-stroke,max(xs)+stroke,max(ys)+stroke
 
 
-def layout_faces(groups,mask,gap=.035,max_shift=None,local_auto=False):
-    """Pack complete faces against the prepared pavement and preceding boards."""
+def layout_faces(groups,mask,gap=.035,max_shift=None,local_auto=False,remember=None):
+    """Pack complete faces against the pavement and preceding boards.
+
+    `mask` is one merged outline or a Ground. With a Ground each face is placed
+    from what lies within its reach, and `remember(values,compute)` may return
+    an earlier placement made from the same values.
+    """
     from shapely import box, intersects, prepare
     import numpy as np
-    if mask is not None:prepare(mask)
+    pieces=isinstance(mask,Ground)
+    if mask is not None and not pieces:prepare(mask)
     use_mask=mask is not None and not mask.is_empty
     occupied=[]
+    taken=np.empty((len(groups),4))
     offsets={}
+    rings=(1,2,3,4,6,9,14,22,35,56,92,150)
     headings=[(math.cos(i*math.tau/16),math.sin(i*math.tau/16)) for i in range(16)]
     ordered = sorted(groups.items(),key=lambda row:not row[1][0].get('board_pose_locked'))
     for oid,items in ordered:
         if items[0].get('board_pose_locked'):
+            taken[len(occupied)]=face_bounds(items,gap)
             occupied.append(face_bounds(items,gap))
             offsets[oid] = (0.,0.)
             continue
@@ -82,32 +190,44 @@ def layout_faces(groups,mask,gap=.035,max_shift=None,local_auto=False):
         vx,vy=items[0].get('board_normal24') or (1.,0.)
         deltas=sorted(((u,v) for u,v in headings if u*vx+v*vy>=-.05),
                       key=lambda d:-(vx*d[0]+vy*d[1]))
-        previous=np.asarray(occupied)
 
-        def free(shifts):
-            frame=np.asarray(shifts)
-            limits=frame[:,[0,1,0,1]]+bounds
-            if len(previous):
-                hits=np.flatnonzero(~((limits[:,None,0]<=previous[None,:,2]) &
-                                      (limits[:,None,2]>=previous[None,:,0]) &
-                                      (limits[:,None,1]<=previous[None,:,3]) &
-                                      (limits[:,None,3]>=previous[None,:,1])).any(axis=1))
-            else:hits=np.arange(len(shifts))
-            if len(hits) and use_mask:hits=hits[~intersects(mask,box(*limits[hits].T))]
-            if not len(hits):return None
-            index=hits[0]
-            occupied.append(limits[index])
-            return shifts[index]
+        def search(previous,blocked):
+            """The first free place: where the face stands, then outwards ring by ring."""
+            def free(shifts):
+                frame=np.asarray(shifts)
+                limits=frame[:,[0,1,0,1]]+bounds
+                if len(previous):
+                    hits=np.flatnonzero(~((limits[:,None,0]<=previous[None,:,2]) &
+                                          (limits[:,None,2]>=previous[None,:,0]) &
+                                          (limits[:,None,1]<=previous[None,:,3]) &
+                                          (limits[:,None,3]>=previous[None,:,1])).any(axis=1))
+                else:hits=np.arange(len(shifts))
+                if len(hits) and blocked is not None:hits=hits[~blocked(limits[hits])]
+                if not len(hits):return None
+                index=hits[0]
+                return shifts[index],tuple(limits[index].tolist())
 
-        delta=free([(0.,0.)])
-        if delta is None:
-            for start in (0,4,8):
-                rings=(1,2,3,4,6,9,14,22,35,56,92,150)[start:start+4]
-                shifts=[(u*step*r,v*step*r) for r in rings for u,v in deltas
-                        if shift_limit is None or step*r<=shift_limit]
-                if shifts:delta=free(shifts)
-                if delta is not None:break
-        if delta is None:
+            found=free([(0.,0.)])
+            if found is None:
+                for start in (0,4,8):
+                    shifts=[(u*step*r,v*step*r) for r in rings[start:start+4] for u,v in deltas
+                            if shift_limit is None or step*r<=shift_limit]
+                    if shifts:found=free(shifts)
+                    if found is not None:break
+            return found
+
+        previous=taken[:len(occupied)]
+        if pieces:
+            # No candidate place lies farther out than the last ring the limit allows.
+            reach=max((step*r for r in rings if shift_limit is None or step*r<=shift_limit),default=0.)+1e-6
+            previous=previous[(previous[:,0]<=x1+reach)&(previous[:,2]>=x0-reach)&(previous[:,1]<=y1+reach)&(previous[:,3]>=y0-reach)]
+            near=mask.around(x0-reach,y0-reach,x1+reach,y1+reach) if use_mask else []
+            def place():return search(previous,(lambda limits:mask.blocked(near,limits)) if near else None)
+            found=place() if remember is None else remember(
+                ((bounds,(vx,vy),shift_limit,gap,previous.tolist()),mask.key(near)),place)
+        else:
+            found=search(previous,(lambda limits:intersects(mask,box(*limits.T))) if use_mask else None)
+        if found is None:
             if local:continue
             if max_shift is not None:return None
             solids=([mask.bounds] if use_mask else [])+occupied
@@ -116,7 +236,10 @@ def layout_faces(groups,mask,gap=.035,max_shift=None,local_auto=False):
                      for x in (a,d) for y in (b,e)),default=0)
             distance=max(0,far)+max(x1-x0,y1-y0)+step
             dx,dy=delta=(vx*distance,vy*distance)
-            occupied.append((x0+dx,y0+dy,x1+dx,y1+dy))
+            found=delta,(x0+dx,y0+dy,x1+dx,y1+dy)
+        delta,spot=found
+        taken[len(occupied)]=spot
+        occupied.append(spot)
         offsets[oid]=delta
     return offsets
 

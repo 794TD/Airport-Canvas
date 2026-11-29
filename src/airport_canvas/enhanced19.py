@@ -32,7 +32,20 @@ def refine(scene,result):
     if not scene._transaction_depth and cached and cached[0]==key:
         for oid in cached[1]:result.pop(oid,None)
         result.update(copy.deepcopy(cached[2]));return result
-    before=set(result);result=_refine(scene,result)
+    before=set(result)
+    if getattr(scene,'_frame_memo',None) is None:result=_refine(scene,result)
+    else:
+        # Of the marks made so far, the network reads enhanced centre lines and holding positions only;
+        # stands and what they generate leave it unchanged.
+        from frame_memo import recall
+        part={k:v for k,v in result.items() if v['props'].get('mark_type') in ('TWY_ENHANCED','HOLD_A','HOLD_B')}
+        def changes():
+            refined=_refine(scene,dict(part))
+            return [k for k in part if k not in refined],[(k,v) for k,v in refined.items() if part.get(k) is not v]
+        removed,added=recall(scene,'enhanced_network',changes,kinds=('STAND','EQUIPMENT'),inputs=(part,))
+        for oid in removed:result.pop(oid,None)
+        # New lines follow everything else in the order they were made, as when refined in place.
+        for oid,mark in added:result.pop(oid,None);result[oid]=mark
     if not scene._transaction_depth:scene._enhanced_cache19=(key,before-set(result),copy.deepcopy({k:v for k,v in result.items() if v['props'].get('enhanced_network19')}))
     return result
 

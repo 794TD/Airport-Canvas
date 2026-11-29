@@ -136,9 +136,8 @@ def no_entry_boards(scene,marks):
         key=(owner,p.get('reverse_site31','REVERSE')) if p.get('reverse_entry13') else (owner,mark['id'])
         sites.setdefault(key,[]).append(mark)
     if not sites:return result
-    from boards24 import pavement
-    from shapely import Point
-    mask=pavement(scene)
+    from boards24 import ground
+    mask=ground(scene)
     accepted=[]
     for (owner,_),rows in sites.items():
         mark=min(rows,key=lambda item:item['id'])
@@ -175,7 +174,7 @@ def no_entry_boards(scene,marks):
             limit=width/2+max(12,width*.55)
             while distance<=limit:
                 anchor=[q[k]+sign*v[k]*distance for k in (0,1)]
-                if mask.distance(Point(anchor))>=1.25:
+                if mask.clear(anchor,1.25):
                     break
                 distance+=.5
             else:
