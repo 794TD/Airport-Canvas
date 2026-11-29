@@ -7,15 +7,19 @@ name: Regression
 # Quick checks, a few minutes, on every push that touches the program: the static
 # release check, importing the entry module and a start from source.
 #
-# Frames against the baseline, one to two hours, only when asked for:
-#   - put [frames] in the message of the last commit you push, or
+# Frames against the baseline, about two hours, only when asked for:
+#   - push a tag whose name starts with frames- to the commit to check
+#     (git tag frames-1 BRANCH, then git push origin frames-1), or
 #   - run the workflow by hand (Actions tab, or: gh workflow run regression.yml --ref BRANCH).
 # Every sample is edited step by step and each full frame must equal the one the
-# baseline builds from the same project data.
+# baseline builds from the same project data. The tag can be deleted afterwards,
+# or kept under one name and moved: a moved tag replaces a comparison still running.
 
 on:
   push:
     branches: ['**']
+    # Tags are not held back by the paths below; v* tags belong to the build workflow.
+    tags: ['frames-*']
     paths:
       - 'src/**'
       - 'docs/ac-projects/**'
@@ -92,16 +96,16 @@ jobs:
   frames:
     name: Frames against the baseline (${{ matrix.name }})
     needs: check
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[frames]')
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/frames-')
     runs-on: ${{ matrix.os }}
     # Every sample is rebuilt a few hundred times; allow for the slow hosted machines.
     timeout-minutes: 240
-    # A newer request for the same branch replaces a running comparison. A push that
-    # does not ask for frames gets a group of its own, so it can never cancel one.
+    # A newer request for the same tag or branch replaces a running comparison. A push
+    # that does not ask for frames gets a group of its own, so it can never cancel one.
     concurrency:
       group: >-
         regression-frames-${{ matrix.os }}-${{
-        (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[frames]'))
+        (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/frames-'))
         && github.ref || github.run_id }}
       cancel-in-progress: true
     strategy:
