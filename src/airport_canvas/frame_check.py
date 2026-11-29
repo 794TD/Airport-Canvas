@@ -10,7 +10,8 @@
 
 Each sample is edited step by step (moves, property changes, renames, deletions,
 undo and redo, settings and group changes). After every step the frame built
-with reuse must equal a full rebuild exactly, floats included.
+with reuse must equal a full rebuild exactly, floats included. A source tree
+without frame_memo has no reuse to check; there only --reference compares anything.
 """
 import argparse,copy,hashlib,json,os,pickle,random,subprocess,sys,tempfile,time
 from concurrent.futures import ThreadPoolExecutor
@@ -225,15 +226,19 @@ def main():
         lines=[line for line in (result.stdout+result.stderr).splitlines()
                if line.strip() and 'propagateSizeHints' not in line and 'qt.qpa.fonts' not in line]
         return result.returncode,lines
+    # A tree without frame_memo reuses nothing, so only the comparison with a reference is left to run.
+    reuse=(HERE/'frame_memo.py').is_file()
+    if not reuse and not args.reference:
+        print('Nothing to check: this source tree has no frame_memo.py and no --reference was given.',flush=True);return 2
     failed=False
     with ThreadPoolExecutor(max_workers=args.jobs) as pool,tempfile.TemporaryDirectory() as folder:
-        jobs={name:pool.submit(run,name) for name in names}
+        jobs={name:pool.submit(run,name) for name in names} if reuse else {}
         references={}
         if args.reference:
             for name in names:
                 ours=str(Path(folder)/f'{name}.new.json');theirs=str(Path(folder)/f'{name}.ref.json')
                 references[name]=(pool.submit(run,name,str(HERE),ours),pool.submit(run,name,args.reference,theirs),ours,theirs)
-        for name in names:
+        for name in jobs:
             code,lines=jobs[name].result()
             print('\n'.join(lines),flush=True);failed|=bool(code)
         for name,(ours_job,theirs_job,ours,theirs) in references.items():
